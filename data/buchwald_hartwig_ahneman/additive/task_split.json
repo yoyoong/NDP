@@ -1,0 +1,42 @@
+{
+  "train": [
+    "task_ab08cf330a1a",
+    "task_79581a9d802e",
+    "task_a8335c3d776c",
+    "task_f8bb4397a64d",
+    "task_7ff9cc2a55b5"
+  ],
+  "val": [
+    "task_a48bc6b9e4ba"
+  ],
+  "test": [
+    "task_5c12d2c252fe",
+    "task_531b2dcbc548",
+    "task_6b9754a28c93",
+    "task_4b91f22f4659",
+    "task_01baaa5ff037",
+    "task_af7fdf49e711",
+    "task_50cb08adbbf7",
+    "task_7bb0f1df4ea7",
+    "task_92a945916fe0",
+    "task_f570abf8c61f",
+    "task_44cb0b4f3940",
+    "task_4f47f6097562",
+    "task_d140bda8195d",
+    "task_31933923007e",
+    "task_915477387ddf",
+    "task_5f343554e87f"
+  ],
+  "dataset": "buchwald_hartwig_ahneman",
+  "task_axis": "additive",
+  "task_fields": [
+    "additive"
+  ],
+  "min_task_size": 1,
+  "seed": 42,
+  "ratios": [
+    0.227,
+    0.045,
+    0.728
+  ]
+}

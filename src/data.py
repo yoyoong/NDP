@@ -1,0 +1,1450 @@
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import re
+from collections import Counter
+from dataclasses import dataclass
+from functools import reduce
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import DataLoader, Dataset, default_collate
+
+from .utils import lightning_imports, load_config
+
+pl, _, _ = lightning_imports()
+
+MISSING_CATEGORY = "__NONE__"
+SPLIT_NAMES = ("train", "val", "test")
+ZERO_VAL_TRAIN_SAMPLE_RATE = 0.10
+PREDEFINED_SPLIT_COLUMN = "__predefined_split"
+PREDEFINED_SOURCE_ROW_COLUMN = "__predefined_source_row"
+
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+HTE_DIR = Path("/home/hongyuyang_cluster/dataset/HTE")
+
+COMMON_COLUMN_ALIASES: Dict[str, List[str]] = {
+    "source_row": ["source_row", "row_id", "index", "Unnamed: 0", "Reaction_No"],
+    "reaction": [
+        "rxn",
+        "reaction",
+        "reaction_smiles",
+        "reaction_smarts",
+        "can_rxn_smiles",
+    ],
+    "electrophile": [
+        "electrophile",
+        "Reactant_1_Short_Hand",
+        "Reactant_1_Name",
+        "aryl_halide",
+        "Aryl SMILES",
+    ],
+    "nucleophile": [
+        "nucleophile",
+        "Reactant_2_Name",
+        "Reactant_2_Short_Hand",
+        "boronic_acid",
+        "Amine SMILES",
+    ],
+    "alcohol": ["alcohol", "alcohol_smiles", "substrate_SMILES"],
+    "sulfonyl_fluoride": [
+        "sulfonyl_fluoride",
+        "sulfonyl_fluoride_smiles",
+        "fluoride_SMILES",
+    ],
+    "product": ["product", "product_smiles"],
+    "reagent": ["reagent", "reagent_smiles", "can_reagent_smi", "new_reagent_smi"],
+    "catalyst": [
+        "catalyst",
+        "Catalyst SMILES",
+        "Catalyst Name",
+        "can_catalyst_smi",
+        "new_catalyst_smi",
+    ],
+    "ligand": ["ligand", "Ligand_Short_Hand"],
+    "base": [
+        "base",
+        "base_smiles",
+        "Reagent_1_Short_Hand",
+        "Base_Short_Hand",
+        "Base SMILES",
+    ],
+    "solvent": [
+        "solvent",
+        "Solvent_1_Short_Hand",
+        "Solvent SMILES",
+        "can_solvent_smi",
+        "new_solvent_smi",
+    ],
+    "additive": ["additive"],
+    "yield": [
+        "yield",
+        "y",
+        "output",
+        "Product_Yield_PCT_Area_UV",
+        "Yield (numerical)",
+    ],
+    "temperature": ["temperature", "temp", "Temperature_C", "new_temperature"],
+    "time": ["time", "reaction_time", "Time_h", "new_time"],
+}
+
+
+DATASETS: Dict[str, Dict[str, Any]] = {
+    "suzuki_miyaura_perera": {
+        "aliases": ["suzuki", "perera"],
+        "processor": "suzuki_perera",
+        "raw_data": HTE_DIR / "Suzuki–Miyaura_Perera.xlsx",
+        "processed_data": HTE_DIR / "Suzuki–Miyaura_Perera.processed.tsv",
+        "categorical_conditions": ["ligand", "base", "solvent"],
+        "continuous_conditions": ["temperature", "time"],
+        "task_fields": ["electrophile", "nucleophile"],
+    },
+    "buchwald_hartwig_ahneman": {
+        "aliases": ["buchwald", "ahneman", "buchwald_hartwig"],
+        "processor": "buchwald_ahneman",
+        "raw_data": HTE_DIR / "Buchwald–Hartwig_Ahneman.xlsx",
+        "sheet_name": "FullCV_01",
+        "default_task_axis": "substrate",
+        "task_axes": {
+            "substrate": {
+                "task_fields": ["electrophile", "nucleophile"],
+                "categorical_conditions": ["ligand", "base", "additive"],
+                "task_core_strategy": "reaction",
+            },
+            "additive": {
+                "task_fields": ["additive"],
+                "categorical_conditions": ["electrophile", "ligand", "base"],
+                "task_core_strategy": "identity_smiles",
+            },
+            "ligand": {
+                "task_fields": ["ligand"],
+                "categorical_conditions": ["electrophile", "base", "additive"],
+                "task_core_strategy": "identity_smiles",
+            },
+            "base": {
+                "task_fields": ["base"],
+                "categorical_conditions": ["electrophile", "ligand", "additive"],
+                "task_core_strategy": "identity_smiles",
+            },
+        },
+        "categorical_conditions": ["ligand", "base", "additive"],
+        "continuous_conditions": [],
+        "task_fields": ["electrophile", "nucleophile"],
+    },
+    "buchwald_hartwig_rinehart": {
+        "aliases": ["rinehart", "lucid_somnambulist", "roche_2023"],
+        "processor": "buchwald_rinehart",
+        "raw_data": HTE_DIR / "Buchwald-Hartwig_Rinehart.processed.csv",
+        "categorical_conditions": ["catalyst", "base", "solvent"],
+        "continuous_conditions": [],
+        "task_fields": ["electrophile", "nucleophile"],
+    },
+    "deoxyfluorination_nielsen": {
+        "aliases": ["deoxyf_nielsen", "deoxyfluorination", "nielsen"],
+        "processor": "deoxyfluorination_nielsen",
+        "raw_data": HTE_DIR / "Deoxyf_Nielsen.csv",
+        "processed_data": HTE_DIR / "Deoxyf_Nielsen.processed.csv",
+        "categorical_conditions": ["base"],
+        "continuous_conditions": [],
+        "task_fields": ["alcohol", "sulfonyl_fluoride"],
+    },
+    "reaxys_multicondi_yield": {
+        "aliases": ["reaxys", "reaxys_multicondi", "reaxys-multicondi-yield"],
+        "processor": "reaxys_multicondi_yield",
+        "raw_data": HTE_DIR / "Reaxys-MultiCondi-Yield" / "Reaxys-MultiCondi-Yield.csv",
+        "default_task_axis": "reaction",
+        # Keep reaction-task and random-row artefacts separate.  This also
+        # prevents checkpoints from the former predefined/pointwise workflow
+        # from being picked up by the new reaction-task evaluation.
+        "always_method_subdir": True,
+        "train_only_categorical_vocab": True,
+        "use_context": False,
+        # Thousands of reaction tasks cannot be rendered as one subplot per
+        # task. Evaluation pools their predictions by context percentage.
+        "pooled_task_evaluation": True,
+        "categorical_conditions": ["reagent", "catalyst", "solvent"],
+        "continuous_conditions": [],
+        "task_fields": ["reaction"],
+        "task_core_strategy": "reaction",
+    },
+}
+
+
+def _dataset_key(label: str) -> str:
+    normalised = _normalise_name(label)
+    for key, spec in DATASETS.items():
+        if normalised in {_normalise_name(key), *(_normalise_name(a) for a in spec.get("aliases", []))}:
+            return key
+    raise KeyError(f"Unknown data.dataset={label!r}. Available datasets: {sorted(DATASETS)}")
+
+
+def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
+    """Expand a dataset label into paths, columns and condition metadata.
+
+    Explicit YAML values are retained as overrides, preserving compatibility with
+    custom datasets and old configuration files.
+    """
+    resolved = copy.deepcopy(dict(config))
+    data = resolved.setdefault("data", {})
+    dataset = _dataset_key(str(data.get("dataset")))
+    spec = DATASETS[dataset]
+    default_task_axis = str(spec.get("default_task_axis", "substrate"))
+    legacy_task_axis = data.get("task_axis")
+    if "split_method" in data and legacy_task_axis is not None:
+        if str(data["split_method"]) != str(legacy_task_axis):
+            raise ValueError(
+                "data.split_method and the deprecated data.task_axis disagree; "
+                "remove task_axis and keep split_method"
+            )
+    split_method = str(data.get("split_method", legacy_task_axis or default_task_axis))
+    task_axis = default_task_axis if split_method == "random" else split_method
+    task_axes = spec.get("task_axes", {})
+    if not task_axes and task_axis != default_task_axis:
+        raise KeyError(
+            f"Dataset {dataset} supports data.split_method={default_task_axis!r} or 'random'"
+        )
+    if task_axes and task_axis not in task_axes:
+        raise KeyError(
+            f"Unknown data.split_method={split_method!r} for {dataset}. "
+            f"Available methods: {sorted([*task_axes, 'random'])}"
+        )
+    axis_spec = task_axes.get(task_axis, {})
+    data["dataset"] = dataset
+    data["split_method"] = split_method
+    if spec.get("predefined_split", False):
+        if split_method != default_task_axis:
+            raise ValueError(
+                f"Dataset {dataset} has source-provided train/val/test files and only "
+                f"supports data.split_method={default_task_axis!r}"
+            )
+        data["predefined_split"] = True
+        data["pointwise_mode"] = bool(spec.get("pointwise_mode", True))
+    else:
+        data.setdefault("predefined_split", False)
+        data.setdefault("pointwise_mode", split_method == "random")
+    data.setdefault(
+        "train_only_categorical_vocab",
+        bool(spec.get("train_only_categorical_vocab", False)),
+    )
+    data.setdefault(
+        "pooled_task_evaluation",
+        bool(spec.get("pooled_task_evaluation", False)),
+    )
+    data.setdefault("use_context", bool(spec.get("use_context", True)))
+    # task_axis used to be the public name for the grouping/splitting method.
+    # Do not propagate it into newly saved configs, but accept it above so old
+    # experiment YAML files continue to work.
+    data.pop("task_axis", None)
+    data.setdefault("processor", spec["processor"])
+    data.setdefault("sheet_name", spec.get("sheet_name", 0))
+    data.setdefault("columns", copy.deepcopy(COMMON_COLUMN_ALIASES))
+    data.setdefault(
+        "categorical_conditions",
+        list(axis_spec.get("categorical_conditions", spec["categorical_conditions"])),
+    )
+    data.setdefault("continuous_conditions", list(spec["continuous_conditions"]))
+    data.setdefault("task_fields", list(axis_spec.get("task_fields", spec["task_fields"])))
+    data.setdefault(
+        "task_core_strategy",
+        axis_spec.get("task_core_strategy", spec.get("task_core_strategy", "reaction")),
+    )
+    if "context_percentages" not in data and "context_ratios" in data:
+        data["context_percentages"] = [
+            100.0 * float(value) for value in data["context_ratios"]
+        ]
+    # Preserve compatibility with configurations created before row-level
+    # random training had its own batch-size setting.
+    if "row_batch_size" not in data and "task_batch_size" in data:
+        data["row_batch_size"] = data["task_batch_size"]
+
+    paths = resolved.setdefault("paths", {})
+    paths.setdefault("raw_data", str(spec["raw_data"]))
+    if spec.get("predefined_split_files") is not None:
+        paths.setdefault(
+            "predefined_split_files",
+            {
+                name: str(path)
+                for name, path in spec["predefined_split_files"].items()
+            },
+        )
+    if spec.get("processed_data") is not None:
+        paths.setdefault("processed_data", str(spec["processed_data"]))
+    axis_suffix = (
+        Path(split_method)
+        if spec.get("always_method_subdir") or split_method != default_task_axis
+        else Path()
+    )
+    artifact_dir = PROJECT_DIR / "data" / dataset / axis_suffix
+    legacy_embedding_cache = paths.pop("embedding_cache", None)
+    paths.pop("split_file", None)
+    if "embedding_caches" not in paths:
+        base = Path(legacy_embedding_cache) if legacy_embedding_cache else artifact_dir / "rxnfp_embeddings.pt"
+        paths["embedding_caches"] = {
+            name: str(base.with_name(f"{base.stem}_{name}{base.suffix}"))
+            for name in SPLIT_NAMES
+        }
+    else:
+        missing = [name for name in SPLIT_NAMES if name not in paths["embedding_caches"]]
+        if missing:
+            raise KeyError(f"paths.embedding_caches is missing entries: {missing}")
+    if "split_csvs" not in paths:
+        paths["split_csvs"] = {
+            name: str(Path(paths["embedding_caches"][name]).with_name(f"{name}.csv"))
+            for name in SPLIT_NAMES
+        }
+    else:
+        missing = [name for name in SPLIT_NAMES if name not in paths["split_csvs"]]
+        if missing:
+            raise KeyError(f"paths.split_csvs is missing entries: {missing}")
+    paths.setdefault("output_dir", str(PROJECT_DIR / "outputs" / dataset / axis_suffix))
+    paths.setdefault("checkpoint_dir", str(PROJECT_DIR / "checkpoints" / dataset / axis_suffix))
+    resolved.setdefault("evaluation", {}).setdefault(
+        "checkpoint", str(Path(paths["checkpoint_dir"]) / "best.ckpt")
+    )
+
+    return resolved
+
+
+def uses_pointwise_mode(config: Mapping[str, Any]) -> bool:
+    """Whether rows, rather than complete tasks, are independent training items."""
+    return bool(
+        config.get("data", {}).get(
+            "pointwise_mode",
+            config.get("data", {}).get("split_method") == "random",
+        )
+    )
+
+
+def _normalise_name(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def resolve_column(
+    columns: Iterable[str], aliases: Sequence[str], required: bool = False
+) -> Optional[str]:
+    normalised = {_normalise_name(column): column for column in columns}
+    for alias in aliases:
+        if _normalise_name(alias) in normalised:
+            return normalised[_normalise_name(alias)]
+    if required:
+        raise KeyError(f"None of {list(aliases)} found in columns: {list(columns)}")
+    return None
+
+
+def read_table(path: str | Path, sheet_name: str | int = 0) -> pd.DataFrame:
+    path = Path(path)
+    if path.suffix.lower() in {".xlsx", ".xls"}:
+        return pd.read_excel(path, sheet_name=sheet_name)
+    if path.suffix.lower() in {".tsv", ".txt"}:
+        return pd.read_csv(path, sep="\t")
+    return pd.read_csv(path)
+
+
+def _merge_raw_metadata(processed: pd.DataFrame, raw: pd.DataFrame, aliases: Mapping[str, List[str]]) -> pd.DataFrame:
+    """Restore condition columns when a processed file only contains rxn/y.
+
+    The supplied Perera TSV stores the zero-based Excel row in ``Unnamed: 0``.
+    A key-based fallback also supports already named source-row columns.
+    """
+    source_col = resolve_column(processed.columns, aliases.get("source_row", []))
+    if source_col is not None:
+        numeric = pd.to_numeric(processed[source_col], errors="coerce")
+        if numeric.notna().all() and numeric.between(0, len(raw) - 1).all():
+            aligned = raw.iloc[numeric.astype(int).to_numpy()].reset_index(drop=True)
+            merged = processed.reset_index(drop=True).copy()
+            for column in aligned.columns:
+                if column not in merged.columns:
+                    merged[column] = aligned[column].to_numpy()
+            merged["source_row"] = numeric.astype(int).to_numpy()
+            return merged
+
+    raw_source = resolve_column(raw.columns, aliases.get("source_row", []))
+    if source_col is None or raw_source is None:
+        raise ValueError("Cannot align processed reactions to raw condition metadata: no source-row column")
+    return processed.merge(raw, left_on=source_col, right_on=raw_source, validate="one_to_one")
+
+
+def _buchwald_product(aryl_halide: str, aniline: str) -> str:
+    """Build the C-N coupling product by replacing aryl Cl/Br/I with aniline N."""
+    try:
+        from rdkit import Chem
+    except ImportError as error:
+        raise RuntimeError("RDKit is required to construct Buchwald-Hartwig reaction products") from error
+
+    aryl = Chem.MolFromSmiles(aryl_halide)
+    amine = Chem.MolFromSmiles(aniline)
+    if aryl is None or amine is None:
+        raise ValueError(f"Invalid Buchwald reactants: {aryl_halide!r}, {aniline!r}")
+    halogens = [atom for atom in aryl.GetAtoms() if atom.GetAtomicNum() in {17, 35, 53}]
+    nitrogens = [atom for atom in amine.GetAtoms() if atom.GetAtomicNum() == 7 and atom.GetTotalNumHs() > 0]
+    if len(halogens) != 1 or len(nitrogens) != 1 or halogens[0].GetDegree() != 1:
+        raise ValueError(f"Expected one aryl halide and one reactive amine N: {aryl_halide!r}")
+    halogen_index = halogens[0].GetIdx()
+    aryl_carbon_index = halogens[0].GetNeighbors()[0].GetIdx()
+    combined = Chem.CombineMols(aryl, amine)
+    editable = Chem.RWMol(combined)
+    nitrogen_index = aryl.GetNumAtoms() + nitrogens[0].GetIdx()
+    editable.AddBond(aryl_carbon_index, nitrogen_index, Chem.BondType.SINGLE)
+    editable.RemoveAtom(halogen_index)
+    product = editable.GetMol()
+    Chem.SanitizeMol(product)
+    return Chem.MolToSmiles(product, canonical=True)
+
+
+def _prepare_buchwald_ahneman(frame: pd.DataFrame, aliases: Mapping[str, List[str]]) -> pd.DataFrame:
+    ligand = resolve_column(frame.columns, aliases["ligand"], required=True)
+    additive = resolve_column(frame.columns, aliases["additive"], required=True)
+    base = resolve_column(frame.columns, aliases["base"], required=True)
+    aryl_halide = resolve_column(frame.columns, ["Aryl halide", *aliases["electrophile"]], required=True)
+    output = resolve_column(frame.columns, aliases["yield"], required=True)
+    aniline = "Cc1ccc(N)cc1"
+    products = {
+        value: _buchwald_product(str(value), aniline)
+        for value in sorted(frame[aryl_halide].dropna().astype(str).unique())
+    }
+    prepared = pd.DataFrame({
+        "source_row": np.arange(len(frame), dtype=np.int64),
+        "electrophile": frame[aryl_halide].astype(str),
+        "nucleophile": "4-methylaniline",
+        "ligand": frame[ligand],
+        "base": frame[base],
+        "additive": frame[additive],
+        "yield": frame[output],
+    })
+    prepared["product"] = prepared["electrophile"].map(products)
+    prepared["reaction_core"] = (
+        prepared["electrophile"] + "." + aniline + ">>" + prepared["product"]
+    )
+    prepared["reaction"] = prepared["reaction_core"]
+    return prepared
+
+
+def _canonicalize_smiles(values: pd.Series, semantic: str) -> pd.Series:
+    """Canonicalize a SMILES column while preserving row order and multiplicity."""
+    try:
+        from rdkit import Chem
+    except ImportError as error:
+        raise RuntimeError("RDKit is required to canonicalize reaction SMILES") from error
+
+    text = values.astype(str).str.strip()
+    canonical: Dict[str, str] = {}
+    invalid: List[str] = []
+    for value in text.unique():
+        molecule = Chem.MolFromSmiles(value)
+        if molecule is None:
+            invalid.append(value)
+        else:
+            canonical[value] = Chem.MolToSmiles(molecule, canonical=True)
+    if invalid:
+        preview = invalid[:5]
+        raise ValueError(f"Invalid {semantic} SMILES ({len(invalid)} unique): {preview}")
+    return text.map(canonical)
+
+
+def _prepare_buchwald_rinehart(
+    frame: pd.DataFrame, aliases: Mapping[str, List[str]]
+) -> pd.DataFrame:
+    """Prepare the Roche/Rinehart Buchwald-Hartwig subset for task learning."""
+    columns = {
+        semantic: resolve_column(frame.columns, aliases[semantic], required=True)
+        for semantic in [
+            "electrophile",
+            "nucleophile",
+            "product",
+            "catalyst",
+            "base",
+            "solvent",
+            "yield",
+        ]
+    }
+    prepared = pd.DataFrame({
+        "source_row": np.arange(len(frame), dtype=np.int64),
+        **{semantic: frame[column] for semantic, column in columns.items()},
+    })
+    for semantic in ["electrophile", "nucleophile", "product"]:
+        prepared[semantic] = _canonicalize_smiles(prepared[semantic], semantic)
+    for semantic in ["catalyst", "base", "solvent"]:
+        prepared[semantic] = prepared[semantic].astype(str).str.strip()
+    prepared["reaction_core"] = (
+        prepared["electrophile"] + "." + prepared["nucleophile"] + ">>" + prepared["product"]
+    )
+    prepared["reaction"] = prepared["reaction_core"]
+    return prepared
+
+
+def _prepare_deoxyfluorination_nielsen(
+    frame: pd.DataFrame, aliases: Mapping[str, List[str]]
+) -> pd.DataFrame:
+    """Prepare Nielsen alcohol/sulfonyl-fluoride pairs as four-base tasks."""
+    columns = {
+        semantic: resolve_column(frame.columns, aliases[semantic], required=True)
+        for semantic in ["alcohol", "sulfonyl_fluoride", "product", "base", "yield"]
+    }
+    source_column = resolve_column(frame.columns, aliases["source_row"])
+    source_rows = (
+        frame[source_column]
+        if source_column is not None
+        else pd.Series(np.arange(len(frame), dtype=np.int64), index=frame.index)
+    )
+    prepared = pd.DataFrame({
+        "source_row": source_rows,
+        **{semantic: frame[column] for semantic, column in columns.items()},
+    })
+    for semantic in ["alcohol", "sulfonyl_fluoride", "product", "base"]:
+        prepared[semantic] = _canonicalize_smiles(prepared[semantic], semantic)
+    prepared["reaction_core"] = (
+        prepared["alcohol"]
+        + "."
+        + prepared["sulfonyl_fluoride"]
+        + ">>"
+        + prepared["product"]
+    )
+    prepared["reaction"] = prepared["reaction_core"]
+    return prepared
+
+
+def _parse_continuous_condition(value: Any) -> float:
+    """Convert scalar, range, or multi-stage condition text to one numeric value.
+
+    Reaxys contains values such as ``"0 - 20"`` and ``"0; 20"``. Their
+    arithmetic mean is a deterministic scalar representation; genuinely missing
+    or non-numeric values remain NaN and are imputed from the training split.
+    """
+    if pd.isna(value):
+        return float("nan")
+    if isinstance(value, (int, float, np.number)):
+        numeric = float(value)
+        return numeric if np.isfinite(numeric) else float("nan")
+    text = str(value).strip()
+    if not text:
+        return float("nan")
+    # A spaced hyphen is a range separator, not the sign of the second value.
+    text = re.sub(r"(?<=\d)\s*-\s*(?=\d)", ";", text)
+    numbers = re.findall(
+        r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?",
+        text,
+    )
+    if not numbers:
+        return float("nan")
+    values = np.asarray([float(number) for number in numbers], dtype=np.float64)
+    return float(values.mean()) if np.isfinite(values).all() else float("nan")
+
+
+def _prepare_reaxys_multicondi_yield(frame: pd.DataFrame) -> pd.DataFrame:
+    """Prepare the merged Reaxys data for row- or reaction-task splitting."""
+    required = {
+        "reaction": "can_rxn_smiles",
+        "reagent": "new_reagent_smi",
+        "catalyst": "new_catalyst_smi",
+        "solvent": "new_solvent_smi",
+        "time": "new_time",
+        "temperature": "new_temperature",
+        "yield": "Yield (numerical)",
+    }
+    missing = [column for column in required.values() if column not in frame]
+    if missing:
+        raise KeyError(f"Reaxys-MultiCondi-Yield is missing required columns: {missing}")
+    prepared = pd.DataFrame(
+        {
+            "source_row": np.arange(len(frame), dtype=np.int64),
+            **{semantic: frame[column] for semantic, column in required.items()},
+        }
+    )
+    prepared["reaction"] = prepared["reaction"].astype(str).str.strip()
+    if prepared["reaction"].eq("").any():
+        raise ValueError("Reaxys-MultiCondi-Yield contains empty can_rxn_smiles values")
+    prepared["time"] = prepared["time"].map(_parse_continuous_condition)
+    prepared["temperature"] = prepared["temperature"].map(_parse_continuous_condition)
+    prepared["reaction_core"] = prepared["reaction"]
+    return prepared
+
+
+def _assign_task_cores(
+    frame: pd.DataFrame, task_fields: Sequence[str], strategy: str
+) -> pd.DataFrame:
+    """Attach one structural embedding source to every configurable task."""
+    frame = frame.copy()
+    if strategy == "reaction":
+        if "reaction_core" in frame:
+            frame["task_core"] = frame["reaction_core"]
+        return frame
+    if strategy != "identity_smiles":
+        raise ValueError(f"Unknown data.task_core_strategy={strategy!r}")
+    if not task_fields:
+        raise ValueError("identity_smiles task cores require at least one task field")
+
+    components: List[pd.Series] = []
+    for semantic in task_fields:
+        if semantic not in frame:
+            raise KeyError(f"Task-core field {semantic!r} is not present in the prepared data")
+        canonical = _canonicalize_smiles(frame[semantic], semantic)
+        frame[semantic] = canonical
+        components.append(canonical)
+    task_smiles = pd.concat(components, axis=1).agg(".".join, axis=1)
+    # RXNFP expects reaction syntax. An identity reaction preserves the unseen
+    # reagent structure as the task-level input without exposing its yields.
+    frame["task_core"] = task_smiles + ">>" + task_smiles
+    return frame
+
+
+def load_reaction_frame(config: Mapping[str, Any]) -> Tuple[pd.DataFrame, Dict[str, str], List[str]]:
+    config = resolve_dataset_config(config)
+    paths = config["paths"]
+    aliases = config["data"]["columns"]
+    processed_path = Path(paths["processed_data"]) if paths.get("processed_data") else None
+    raw_path = Path(paths["raw_data"])
+    sheet_name = config["data"].get("sheet_name", 0)
+    if config["data"].get("predefined_split", False):
+        split_files = paths.get("predefined_split_files", {})
+        missing_splits = [name for name in SPLIT_NAMES if name not in split_files]
+        if missing_splits:
+            raise KeyError(f"paths.predefined_split_files is missing entries: {missing_splits}")
+        split_frames = []
+        for name in SPLIT_NAMES:
+            split_frame = read_table(split_files[name], sheet_name=sheet_name)
+            split_frame[PREDEFINED_SPLIT_COLUMN] = name
+            split_frame[PREDEFINED_SOURCE_ROW_COLUMN] = np.arange(
+                len(split_frame), dtype=np.int64
+            )
+            split_frames.append(split_frame)
+        frame = pd.concat(split_frames, ignore_index=True)
+    else:
+        frame = (
+            read_table(processed_path)
+            if processed_path is not None and processed_path.exists()
+            else read_table(raw_path, sheet_name=sheet_name)
+        )
+
+    if config["data"].get("processor") == "buchwald_ahneman":
+        frame = _prepare_buchwald_ahneman(frame, aliases)
+    elif config["data"].get("processor") == "buchwald_rinehart":
+        frame = _prepare_buchwald_rinehart(frame, aliases)
+    elif config["data"].get("processor") == "deoxyfluorination_nielsen":
+        frame = _prepare_deoxyfluorination_nielsen(frame, aliases)
+    elif config["data"].get("processor") == "reaxys_multicondi_yield":
+        frame = _prepare_reaxys_multicondi_yield(frame)
+
+    task_fields = config["data"].get("task_fields", ["electrophile", "nucleophile"])
+    frame = _assign_task_cores(
+        frame,
+        task_fields,
+        str(config["data"].get("task_core_strategy", "reaction")),
+    )
+    required_semantics = [*task_fields, *config["data"]["categorical_conditions"]]
+    if raw_path.exists() and any(resolve_column(frame.columns, aliases[key]) is None for key in required_semantics):
+        frame = _merge_raw_metadata(frame, read_table(raw_path, sheet_name=sheet_name), aliases)
+
+    resolved: Dict[str, str] = {}
+    for semantic in [
+        "source_row", "reaction", "electrophile", "nucleophile", "alcohol",
+        "sulfonyl_fluoride", "product",
+        "reagent", "catalyst", "ligand", "base", "solvent", "additive", "yield", "temperature", "time",
+    ]:
+        column = resolve_column(frame.columns, aliases.get(semantic, []))
+        if column is not None:
+            resolved[semantic] = column
+
+    required = ["reaction", "yield", *task_fields, *config["data"]["categorical_conditions"]]
+    for semantic in required:
+        if semantic not in resolved:
+            raise KeyError(f"Required semantic column '{semantic}' was not detected. Resolved: {resolved}")
+
+    clean = pd.DataFrame(index=frame.index)
+    for semantic, column in resolved.items():
+        clean[semantic] = frame[column]
+    if "reaction_core" in frame:
+        clean["reaction_core"] = frame["reaction_core"]
+    if "task_core" in frame:
+        clean["task_core"] = frame["task_core"]
+    for marker in [PREDEFINED_SPLIT_COLUMN, PREDEFINED_SOURCE_ROW_COLUMN]:
+        if marker in frame:
+            clean[marker] = frame[marker].to_numpy()
+    clean["source_row"] = clean.get("source_row", pd.Series(frame.index, index=frame.index))
+    clean["reaction"] = clean["reaction"].astype(str)
+    if "product" not in clean:
+        clean["product"] = clean["reaction"].str.split(">>", n=1).str[-1]
+
+    for column in [*task_fields, *config["data"]["categorical_conditions"]]:
+        clean[column] = clean[column].fillna(MISSING_CATEGORY).astype(str)
+
+    raw_y = pd.to_numeric(clean["yield"], errors="coerce")
+    if raw_y.isna().any():
+        raise ValueError(f"Yield contains {int(raw_y.isna().sum())} non-numeric/missing values")
+    scale = 100.0 if float(raw_y.max()) > 1.5 else 1.0
+    clean["yield"] = (raw_y / scale).clip(0.0, 1.0)
+
+    requested_continuous = config["data"].get("continuous_conditions", [])
+    continuous = [name for name in requested_continuous if name in clean]
+    for name in continuous:
+        clean[name] = clean[name].map(_parse_continuous_condition)
+
+    clean["task_label"] = clean[task_fields].astype(str).agg(" || ".join, axis=1)
+    clean["task_id"] = clean["task_label"].map(
+        lambda text: "task_" + hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+    )
+    min_size = int(config["data"].get("min_task_size", 1))
+    sizes = clean.groupby("task_id")["task_id"].transform("size")
+    clean = clean.loc[sizes >= min_size].reset_index(drop=True)
+    if clean.empty:
+        raise ValueError(f"No tasks have at least min_task_size={min_size} observations")
+    return clean, resolved, continuous
+
+
+def _lhs_components(reaction: str) -> set[str]:
+    return {part for part in reaction.split(">>", 1)[0].split(".") if part}
+
+
+def _heavy_atom_count(smiles: str) -> int:
+    try:
+        from rdkit import Chem
+        molecule = Chem.MolFromSmiles(smiles)
+        return molecule.GetNumHeavyAtoms() if molecule is not None else 0
+    except ImportError:
+        return sum(character.isalpha() and character.isupper() for character in smiles)
+
+
+def _substrate_for_label(
+    frame: pd.DataFrame, semantic: str, label: str, global_common: set[str]
+) -> str:
+    component_sets = [_lhs_components(rxn) for rxn in frame.loc[frame[semantic] == label, "reaction"]]
+    common = reduce(set.intersection, component_sets) - global_common
+    # A substrate label that occurs in only one task has both substrates in its
+    # intersection. Its own molecule is more specific to this semantic label,
+    # whereas the partner is shared by several labels (e.g. the common bromide in
+    # the three reverse-orientation Perera tasks).
+    def specificity(value: str) -> int:
+        present = frame["reaction"].map(lambda reaction: value in _lhs_components(reaction))
+        return int(frame.loc[present, semantic].nunique())
+
+    candidates = sorted(
+        common,
+        key=lambda value: (specificity(value), -_heavy_atom_count(value), -len(value)),
+    )
+    if not candidates:
+        raise ValueError(f"Could not infer substrate SMILES for {semantic}={label!r}")
+    return candidates[0]
+
+
+def infer_reaction_cores(frame: pd.DataFrame) -> Dict[str, str]:
+    """Resolve one structural RXNFP input per configured task.
+
+    Components invariant over the complete dataset (catalyst, water and internal
+    standard in this dataset) are removed. Intersections by substrate label then
+    isolate the corresponding substrate molecule independent of conditions.
+    """
+    core_column = "task_core" if "task_core" in frame else "reaction_core"
+    if core_column in frame:
+        cores: Dict[str, str] = {}
+        for task_id, group in frame.groupby("task_id", sort=True):
+            values = group[core_column].dropna().astype(str).unique()
+            if len(values) != 1:
+                raise ValueError(
+                    f"Task {task_id} has {len(values)} structural cores; expected one"
+                )
+            cores[task_id] = values[0]
+        return cores
+
+    all_sets = [_lhs_components(rxn) for rxn in frame["reaction"]]
+    global_common = reduce(set.intersection, all_sets)
+    electrophiles = {
+        label: _substrate_for_label(frame, "electrophile", label, global_common)
+        for label in sorted(frame["electrophile"].unique())
+    }
+    nucleophiles = {
+        label: _substrate_for_label(frame, "nucleophile", label, global_common)
+        for label in sorted(frame["nucleophile"].unique())
+    }
+    cores: Dict[str, str] = {}
+    for task_id, group in frame.groupby("task_id", sort=True):
+        first = group.iloc[0]
+        product = str(first["product"])
+        if group["product"].nunique() != 1:
+            raise ValueError(f"Task {task_id} has multiple products; cannot define one reaction core")
+        cores[task_id] = f"{electrophiles[first['electrophile']]}.{nucleophiles[first['nucleophile']]}>>{product}"
+    return cores
+
+
+def resolve_split_ratios(config: Mapping[str, Any]) -> Tuple[List[float], List[float]]:
+    """Return requested and effective train/val/test ratios.
+
+    With a zero validation ratio, train/test are first split using their stated
+    ratios. Validation is then an overlapping random 10% subset of train: train
+    stays at 70% for ``[0.7, 0.0, 0.3]``, while the reported nominal ratios are
+    ``[0.7, 0.07, 0.3]`` and intentionally sum to 1.07.
+    """
+    if config["data"].get("predefined_split", False):
+        return [], []
+    requested = [float(value) for value in config["data"]["split_ratios"]]
+    if (
+        len(requested) != 3
+        or any(value < 0.0 for value in requested)
+    ):
+        raise ValueError(
+            "data.split_ratios must contain three non-negative train/val/test ratios"
+        )
+    if not np.isclose(sum(requested), 1.0):
+        raise ValueError("data.split_ratios must sum to 1 before the validation fallback")
+    if requested[0] <= 0.0 or requested[2] <= 0.0:
+        raise ValueError("data.split_ratios must allocate a positive proportion to train and test")
+    effective = list(requested)
+    if effective[1] == 0.0:
+        effective[1] = effective[0] * ZERO_VAL_TRAIN_SAMPLE_RATE
+    return requested, effective
+
+
+def _partition_indices(count: int, ratios: Sequence[float], seed: int) -> Dict[str, List[int]]:
+    positive_splits = sum(value > 0.0 for value in ratios)
+    if count < positive_splits:
+        raise ValueError(
+            f"Cannot create {positive_splits} non-empty splits from only {count} items"
+        )
+
+    raw_counts = np.asarray(ratios, dtype=np.float64) * count
+    counts = np.floor(raw_counts).astype(np.int64)
+    for index in np.argsort(-(raw_counts - counts), kind="stable")[: count - int(counts.sum())]:
+        counts[index] += 1
+
+    # Rounding can leave a small positive split empty. Move one item from the
+    # largest viable donor while preserving the total exactly.
+    for index, ratio in enumerate(ratios):
+        if ratio > 0.0 and counts[index] == 0:
+            donors = [i for i, value in enumerate(counts) if value > 1]
+            if not donors:
+                raise ValueError(f"Not enough items for split ratios {list(ratios)}")
+            donor = max(donors, key=lambda i: counts[i])
+            counts[donor] -= 1
+            counts[index] += 1
+
+    order = np.random.default_rng(seed).permutation(count)
+    result: Dict[str, List[int]] = {}
+    start = 0
+    for name, size in zip(SPLIT_NAMES, counts):
+        stop = start + int(size)
+        result[name] = order[start:stop].astype(int).tolist()
+        start = stop
+    return result
+
+
+@dataclass(frozen=True)
+class SplitAssignment:
+    row_indices: Dict[str, List[int]]
+    task_ids: Dict[str, List[str]]
+    requested_ratios: List[float]
+    effective_ratios: List[float]
+
+
+def create_data_split(frame: pd.DataFrame, config: Mapping[str, Any]) -> SplitAssignment:
+    """Create an in-memory split; no sidecar JSON is read or written."""
+    if config["data"].get("predefined_split", False):
+        if PREDEFINED_SPLIT_COLUMN not in frame:
+            raise ValueError(
+                f"Predefined data is missing the internal {PREDEFINED_SPLIT_COLUMN!r} marker"
+            )
+        observed = set(frame[PREDEFINED_SPLIT_COLUMN].astype(str).unique())
+        if observed != set(SPLIT_NAMES):
+            raise ValueError(
+                f"Expected predefined splits {list(SPLIT_NAMES)}, found {sorted(observed)}"
+            )
+        row_indices = {
+            name: np.flatnonzero(
+                frame[PREDEFINED_SPLIT_COLUMN].eq(name).to_numpy()
+            ).astype(int).tolist()
+            for name in SPLIT_NAMES
+        }
+        split_task_ids = {
+            name: sorted(frame.iloc[indices]["task_id"].unique())
+            for name, indices in row_indices.items()
+        }
+        total = float(len(frame))
+        actual_ratios = [len(row_indices[name]) / total for name in SPLIT_NAMES]
+        return SplitAssignment(row_indices, split_task_ids, actual_ratios, actual_ratios)
+
+    requested, effective = resolve_split_ratios(config)
+    split_method = str(config["data"]["split_method"])
+    seed = int(config["seed"])
+    use_train_subset_for_validation = requested[1] == 0.0
+
+    if split_method == "random":
+        row_indices = _partition_indices(len(frame), requested, seed)
+        if use_train_subset_for_validation:
+            train_indices = row_indices["train"]
+            validation_count = max(
+                1,
+                int(round(len(train_indices) * ZERO_VAL_TRAIN_SAMPLE_RATE)),
+            )
+            permutation = np.random.default_rng(seed + 1).permutation(len(train_indices))
+            row_indices["val"] = [
+                train_indices[index] for index in permutation[:validation_count]
+            ]
+    else:
+        task_ids = sorted(frame["task_id"].unique())
+        task_positions = _partition_indices(len(task_ids), requested, seed)
+        tasks_by_split = {
+            name: {task_ids[index] for index in task_positions[name]}
+            for name in SPLIT_NAMES
+        }
+        if use_train_subset_for_validation:
+            train_tasks = sorted(tasks_by_split["train"])
+            validation_count = max(
+                1,
+                int(round(len(train_tasks) * ZERO_VAL_TRAIN_SAMPLE_RATE)),
+            )
+            permutation = np.random.default_rng(seed + 1).permutation(len(train_tasks))
+            tasks_by_split["val"] = {
+                train_tasks[index] for index in permutation[:validation_count]
+            }
+        row_indices = {
+            name: np.flatnonzero(frame["task_id"].isin(tasks_by_split[name]).to_numpy())
+            .astype(int)
+            .tolist()
+            for name in SPLIT_NAMES
+        }
+
+    split_task_ids = {
+        name: sorted(frame.iloc[indices]["task_id"].unique())
+        for name, indices in row_indices.items()
+    }
+    return SplitAssignment(row_indices, split_task_ids, requested, effective)
+
+
+def extract_raw_split_frames(
+    config: Mapping[str, Any],
+    frame: pd.DataFrame,
+    assignment: SplitAssignment,
+) -> Dict[str, pd.DataFrame]:
+    """Select each split directly from the configured raw data table.
+
+    Prepared model rows retain ``source_row`` as their link to the original
+    input. Most processors use a zero-based source position; datasets with an
+    explicit non-positional row identifier fall back to matching that column.
+    Exported rows are sorted back into original-file order for readability.
+    """
+    if config["data"].get("predefined_split", False):
+        return {
+            name: read_table(
+                config["paths"]["predefined_split_files"][name],
+                sheet_name=config["data"].get("sheet_name", 0),
+            )
+            for name in SPLIT_NAMES
+        }
+
+    raw_path = Path(config["paths"]["raw_data"])
+    raw = read_table(raw_path, sheet_name=config["data"].get("sheet_name", 0))
+    source_values = frame["source_row"]
+    numeric = pd.to_numeric(source_values, errors="coerce")
+
+    if (
+        numeric.notna().all()
+        and np.equal(numeric, np.floor(numeric)).all()
+        and numeric.between(0, len(raw) - 1).all()
+    ):
+        source_positions = numeric.astype(int).to_numpy()
+    else:
+        aliases = config["data"].get("columns", COMMON_COLUMN_ALIASES)
+        raw_source_column = resolve_column(raw.columns, aliases.get("source_row", []))
+        if raw_source_column is None:
+            raise ValueError(
+                f"Cannot map processed rows back to raw data {raw_path}: "
+                "source_row is not a zero-based position and the raw table has no source-row column"
+            )
+        raw_keys = raw[raw_source_column].astype(str)
+        if raw_keys.duplicated().any():
+            raise ValueError(
+                f"Cannot map rows through non-unique raw source column {raw_source_column!r}"
+            )
+        key_to_position = {
+            value: position for position, value in enumerate(raw_keys.tolist())
+        }
+        missing = sorted(set(source_values.astype(str)) - set(key_to_position))
+        if missing:
+            raise ValueError(
+                f"Raw data {raw_path} is missing source-row values: {missing[:10]}"
+            )
+        source_positions = np.asarray(
+            [key_to_position[value] for value in source_values.astype(str)], dtype=np.int64
+        )
+
+    result: Dict[str, pd.DataFrame] = {}
+    for name in SPLIT_NAMES:
+        positions = source_positions[np.asarray(assignment.row_indices[name], dtype=np.int64)]
+        result[name] = raw.iloc[np.sort(positions)].reset_index(drop=True)
+    return result
+
+
+def frame_fingerprint(frame: pd.DataFrame) -> str:
+    """Fingerprint row identity/content so stale split caches fail loudly."""
+    columns = [
+        name
+        for name in ["source_row", "task_id", "reaction", "task_core", "yield"]
+        if name in frame
+    ]
+    digest = hashlib.sha256()
+    for row in frame[columns].itertuples(index=False, name=None):
+        digest.update(json.dumps(row, ensure_ascii=False, default=str).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def split_cache_metadata(
+    config: Mapping[str, Any], frame: pd.DataFrame, assignment: SplitAssignment
+) -> Dict[str, Any]:
+    return {
+        "dataset": str(config["data"].get("dataset", "")),
+        "split_method": str(config["data"]["split_method"]),
+        "task_fields": list(config["data"].get("task_fields", [])),
+        "min_task_size": int(config["data"].get("min_task_size", 1)),
+        "seed": int(config["seed"]),
+        "model_name": str(config["rxnfp"].get("model_name", "bert_ft")),
+        "requested_ratios": assignment.requested_ratios,
+        "effective_ratios": assignment.effective_ratios,
+        "frame_fingerprint": frame_fingerprint(frame),
+    }
+
+
+def load_split_embedding_caches(
+    config: Mapping[str, Any],
+    frame: pd.DataFrame,
+    cores: Mapping[str, str],
+    expected_dim: int,
+) -> Tuple[Dict[str, Dict[str, torch.Tensor]], Dict[str, List[int]]]:
+    """Load split membership and RXNFP vectors from the three cache files."""
+    expected_assignment = create_data_split(frame, config)
+    expected_metadata = split_cache_metadata(config, frame, expected_assignment)
+    embeddings_by_split: Dict[str, Dict[str, torch.Tensor]] = {}
+    row_indices: Dict[str, List[int]] = {}
+
+    for name in SPLIT_NAMES:
+        path = Path(config["paths"]["embedding_caches"][name])
+        if not path.exists():
+            raise FileNotFoundError(
+                f"RXNFP {name} cache not found: {path}. Run "
+                "`python -m src.rxnfp_features --config ...` first."
+            )
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        if not isinstance(payload, dict) or payload.get("version") != 2:
+            raise ValueError(f"Invalid RXNFP split-cache format: {path}")
+
+        stale = [
+            key
+            for key, value in expected_metadata.items()
+            if payload.get(key) != value
+        ]
+        if payload.get("split") != name:
+            stale.append("split")
+        if int(payload.get("embedding_dim", -1)) != expected_dim:
+            stale.append("embedding_dim")
+        if stale:
+            raise ValueError(
+                f"Stale RXNFP {name} cache {path}; changed fields: {sorted(set(stale))}. "
+                "Regenerate the split embeddings."
+            )
+
+        indices = payload.get("row_indices")
+        if not isinstance(indices, list) or any(
+            not isinstance(index, int) or index < 0 or index >= len(frame) for index in indices
+        ):
+            raise ValueError(f"Invalid row_indices in RXNFP cache: {path}")
+        expected_indices = expected_assignment.row_indices[name]
+        if indices != expected_indices:
+            raise ValueError(
+                f"Stale RXNFP {name} cache {path}; split membership changed. "
+                "Regenerate the split embeddings."
+            )
+        expected_tasks = expected_assignment.task_ids[name]
+        if payload.get("task_ids") != expected_tasks:
+            raise ValueError(f"Stale RXNFP {name} cache {path}; task membership changed")
+
+        raw_embeddings = payload.get("embeddings")
+        cached_cores = payload.get("reaction_cores")
+        if not isinstance(raw_embeddings, dict) or not isinstance(cached_cores, dict):
+            raise ValueError(f"Invalid embeddings/reaction_cores in RXNFP cache: {path}")
+        missing = sorted(set(expected_tasks) - set(raw_embeddings))
+        changed = sorted(
+            task_id for task_id in expected_tasks if cached_cores.get(task_id) != cores[task_id]
+        )
+        if missing or changed:
+            raise ValueError(
+                f"Stale RXNFP {name} cache. Missing tasks={missing}; changed cores={changed}"
+            )
+        embeddings = {
+            task_id: torch.as_tensor(raw_embeddings[task_id], dtype=torch.float32)
+            for task_id in expected_tasks
+        }
+        bad = {
+            task_id: tuple(value.shape)
+            for task_id, value in embeddings.items()
+            if value.shape != (expected_dim,)
+        }
+        if bad:
+            raise ValueError(f"Expected {expected_dim}-d RXNFP vectors in {path}, found: {bad}")
+        embeddings_by_split[name] = embeddings
+        row_indices[name] = indices
+
+    requested_ratios, _ = resolve_split_ratios(config)
+    if not config["data"].get("predefined_split", False) and requested_ratios[1] == 0.0:
+        train_rows = set(row_indices["train"])
+        val_rows = set(row_indices["val"])
+        test_rows = set(row_indices["test"])
+        if (
+            not val_rows.issubset(train_rows)
+            or train_rows.intersection(test_rows)
+            or train_rows.union(test_rows) != set(range(len(frame)))
+        ):
+            raise ValueError(
+                "RXNFP split caches must cover all rows with validation as a subset of train"
+            )
+    else:
+        counts = Counter(index for indices in row_indices.values() for index in indices)
+        if counts != Counter(range(len(frame))):
+            raise ValueError("RXNFP split caches do not partition the current data rows exactly once")
+    return embeddings_by_split, row_indices
+
+
+class TaskDataset(Dataset):
+    def __init__(self, tasks: List[Dict[str, Any]]):
+        self.tasks = tasks
+
+    def __len__(self) -> int:
+        return len(self.tasks)
+
+    def __getitem__(self, index: int) -> Dict[str, Any]:
+        return self.tasks[index]
+
+
+def collate_tasks(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return batch
+
+
+def collate_points(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return default_collate(batch)
+
+
+class ReactionTaskDataModule(pl.LightningDataModule):
+    def __init__(self, config: Mapping[str, Any]):
+        super().__init__()
+        self.config = resolve_dataset_config(config)
+        self.frame: Optional[pd.DataFrame] = None
+        self.resolved_columns: Dict[str, str] = {}
+        self.continuous_columns: List[str] = []
+        self.vocabs: Dict[str, Dict[str, int]] = {}
+        self.continuous_stats: Dict[str, Dict[str, float]] = {}
+        self.split: Dict[str, List[str]] = {}
+        self.split_row_counts: Dict[str, int] = {}
+        self.tasks: Dict[str, List[Dict[str, Any]]] = {}
+        self.pointwise_mode = uses_pointwise_mode(self.config)
+
+    @property
+    def vocab_sizes(self) -> Dict[str, int]:
+        return {name: len(vocab) for name, vocab in self.vocabs.items()}
+
+    @property
+    def continuous_dim(self) -> int:
+        return len(self.continuous_columns)
+
+    @property
+    def batch_size_setting(self) -> str:
+        return "row_batch_size" if self.pointwise_mode else "task_batch_size"
+
+    @property
+    def batch_size(self) -> int:
+        setting = self.batch_size_setting
+        if setting not in self.config["data"]:
+            raise KeyError(f"data.{setting} is required for the selected split_method")
+        value = int(self.config["data"][setting])
+        if value <= 0:
+            raise ValueError(f"data.{setting} must be a positive integer")
+        return value
+
+    def setup(self, stage: Optional[str] = None) -> None:
+        if self.frame is not None:
+            return
+        frame, resolved, continuous = load_reaction_frame(self.config)
+        cores = infer_reaction_cores(frame)
+        embeddings, row_indices = load_split_embedding_caches(
+            self.config,
+            frame,
+            cores,
+            int(self.config["rxnfp"]["embedding_dim"]),
+        )
+        split_frames = {
+            name: frame.iloc[indices].copy()
+            for name, indices in row_indices.items()
+        }
+        split = {
+            name: sorted(split_frame["task_id"].unique())
+            for name, split_frame in split_frames.items()
+        }
+        categorical = self.config["data"]["categorical_conditions"]
+        train_rows = split_frames["train"]
+        vocabulary_rows = (
+            train_rows
+            if self.config["data"].get("train_only_categorical_vocab", False)
+            else frame
+        )
+        self.vocabs = {
+            name: {
+                value: index
+                for index, value in enumerate(sorted(vocabulary_rows[name].unique()))
+            }
+            for name in categorical
+        }
+        missing_fallbacks = {
+            name: self.vocabs[name].get(MISSING_CATEGORY) for name in categorical
+        }
+        if self.config["data"].get("train_only_categorical_vocab", False):
+            unavailable = [name for name, index in missing_fallbacks.items() if index is None]
+            if unavailable:
+                raise ValueError(
+                    "Training-only categorical vocabularies require a missing-category "
+                    f"fallback in the training split; unavailable for {unavailable}"
+                )
+
+        def categorical_index(name: str, value: str) -> int:
+            index = self.vocabs[name].get(value)
+            if index is not None:
+                return index
+            fallback = missing_fallbacks[name]
+            if fallback is None:
+                raise KeyError(f"Unknown {name} category without fallback: {value!r}")
+            return fallback
+
+        self.continuous_stats = {}
+        for name in continuous:
+            train_values = pd.to_numeric(train_rows[name], errors="coerce").replace(
+                [np.inf, -np.inf], np.nan
+            )
+            if not train_values.notna().any():
+                raise ValueError(f"Continuous condition {name!r} has no numeric training values")
+            median = float(train_values.median())
+            filled = train_values.fillna(median)
+            mean = float(filled.mean())
+            std = float(filled.std(ddof=0))
+            self.continuous_stats[name] = {
+                "median": median,
+                "mean": mean,
+                "std": std if std > 1e-12 else 1.0,
+            }
+
+        by_split: Dict[str, List[Dict[str, Any]]] = {name: [] for name in SPLIT_NAMES}
+        if self.pointwise_mode:
+            for split_name, split_frame in split_frames.items():
+                for frame_index, row in split_frame.sort_values("source_row").iterrows():
+                    task_id = str(row["task_id"])
+                    continuous_values = [
+                        (
+                            (
+                                float(row[name])
+                                if pd.notna(row[name])
+                                else self.continuous_stats[name]["median"]
+                            )
+                            - self.continuous_stats[name]["mean"]
+                        )
+                        / self.continuous_stats[name]["std"]
+                        for name in continuous
+                    ]
+                    by_split[split_name].append(
+                        {
+                            "sample_id": f"sample_{int(frame_index):08d}",
+                            "task_id": task_id,
+                            "task_label": str(row["task_label"]),
+                            "reaction_core": cores[task_id],
+                            "rxnfp": embeddings[split_name][task_id],
+                            "categorical": {
+                                name: torch.tensor(
+                                    categorical_index(name, str(row[name])), dtype=torch.long
+                                )
+                                for name in categorical
+                            },
+                            "continuous": torch.tensor(
+                                continuous_values, dtype=torch.float32
+                            ),
+                            "y": torch.tensor(float(row["yield"]), dtype=torch.float32),
+                            "row_id": torch.tensor(int(row["source_row"]), dtype=torch.long),
+                            "condition_label": " | ".join(
+                                str(row[name]) for name in categorical
+                            ),
+                        }
+                    )
+        else:
+            for split_name, split_frame in split_frames.items():
+                for task_id, group in split_frame.groupby("task_id", sort=True):
+                    group = group.sort_values("source_row").reset_index(drop=True)
+                    categorical_indices = {
+                        name: torch.tensor(
+                            [categorical_index(name, value) for value in group[name]],
+                            dtype=torch.long,
+                        )
+                        for name in categorical
+                    }
+                    if continuous:
+                        continuous_values = np.stack(
+                            [
+                                (
+                                    group[name]
+                                    .fillna(self.continuous_stats[name]["median"])
+                                    .to_numpy(np.float32)
+                                    - self.continuous_stats[name]["mean"]
+                                )
+                                / self.continuous_stats[name]["std"]
+                                for name in continuous
+                            ],
+                            axis=1,
+                        )
+                    else:
+                        continuous_values = np.zeros((len(group), 0), dtype=np.float32)
+                    first = group.iloc[0]
+                    task = {
+                        "task_id": task_id,
+                        "task_label": first["task_label"],
+                        "reaction_core": cores[task_id],
+                        "rxnfp": embeddings[split_name][task_id],
+                        "categorical": categorical_indices,
+                        "continuous": torch.tensor(continuous_values, dtype=torch.float32),
+                        "y": torch.tensor(group["yield"].to_numpy(np.float32)).unsqueeze(-1),
+                        "row_id": torch.tensor(
+                            pd.to_numeric(group["source_row"]).to_numpy(np.int64)
+                        ),
+                        "condition_labels": group[categorical]
+                        .astype(str)
+                        .agg(" | ".join, axis=1)
+                        .tolist(),
+                    }
+                    by_split[split_name].append(task)
+
+        self.frame = frame
+        self.resolved_columns = resolved
+        self.continuous_columns = continuous
+        self.split = split
+        self.split_row_counts = {name: len(indices) for name, indices in row_indices.items()}
+        self.tasks = by_split
+
+    def _loader(self, name: str, shuffle: bool) -> DataLoader:
+        return DataLoader(
+            TaskDataset(self.tasks[name]),
+            batch_size=self.batch_size,
+            shuffle=shuffle,
+            num_workers=int(self.config["data"].get("num_workers", 0)),
+            collate_fn=collate_points if self.pointwise_mode else collate_tasks,
+            persistent_workers=int(self.config["data"].get("num_workers", 0)) > 0,
+        )
+
+    def train_dataloader(self) -> DataLoader:
+        return self._loader("train", True)
+
+    def val_dataloader(self) -> DataLoader:
+        return self._loader("val", False)
+
+    def test_dataloader(self) -> DataLoader:
+        return self._loader("test", False)
+
+    def summary(self) -> Dict[str, Any]:
+        if self.frame is None:
+            self.setup()
+        assert self.frame is not None
+        requested_ratios, effective_ratios = resolve_split_ratios(self.config)
+        if self.config["data"].get("predefined_split", False):
+            total_rows = float(sum(self.split_row_counts.values()))
+            requested_ratios = [
+                self.split_row_counts[name] / total_rows for name in SPLIT_NAMES
+            ]
+            effective_ratios = list(requested_ratios)
+        return {
+            "dataset": self.config["data"]["dataset"],
+            "split_method": self.config["data"]["split_method"],
+            "training_unit": "reaction_row" if self.pointwise_mode else "task",
+            "use_context": bool(self.config["data"].get("use_context", True)),
+            "batch_size_setting": self.batch_size_setting,
+            "batch_size": self.batch_size,
+            "requested_split_ratios": requested_ratios,
+            "effective_split_ratios": effective_ratios,
+            "rows": len(self.frame),
+            "tasks": int(self.frame["task_id"].nunique()),
+            "task_size": self.frame.groupby("task_id").size().describe().to_dict(),
+            "split_task_counts": {name: len(ids) for name, ids in self.split.items()},
+            "split_row_counts": self.split_row_counts,
+            "split_training_item_counts": {
+                name: len(items) for name, items in self.tasks.items()
+            },
+            "resolved_columns": self.resolved_columns,
+            "continuous_conditions_used": self.continuous_columns,
+            "categorical_vocab_sizes": self.vocab_sizes,
+        }
+
+
+def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) -> Dict[str, Any]:
+    config = resolve_dataset_config(config)
+    frame, resolved, continuous = load_reaction_frame(config)
+    cores = infer_reaction_cores(frame)
+    assignment = create_data_split(frame, config)
+    if require_embeddings:
+        load_split_embedding_caches(
+            config, frame, cores, int(config["rxnfp"]["embedding_dim"])
+        )
+    return {
+        "dataset": config["data"]["dataset"],
+        "split_method": config["data"]["split_method"],
+        "use_context": bool(config["data"].get("use_context", True)),
+        "requested_split_ratios": assignment.requested_ratios,
+        "effective_split_ratios": assignment.effective_ratios,
+        "rows": len(frame),
+        "tasks": int(frame["task_id"].nunique()),
+        "task_sizes": frame.groupby("task_id").size().describe().to_dict(),
+        "resolved_columns": resolved,
+        "continuous_conditions_used": continuous,
+        "split_task_counts": {
+            name: len(assignment.task_ids[name]) for name in SPLIT_NAMES
+        },
+        "split_row_counts": {
+            name: len(assignment.row_indices[name]) for name in SPLIT_NAMES
+        },
+        "reaction_cores": cores,
+        "embedding_caches_checked": require_embeddings,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Regenerate split-specific RXNFP embeddings, then inspect the HTE data split"
+        )
+    )
+    parser.add_argument("--config", default="configs/demo.yaml")
+    parser.add_argument(
+        "--require-embeddings",
+        action="store_true",
+        help=(
+            "Deprecated compatibility flag; src.data now always regenerates and "
+            "validates the embedding caches"
+        ),
+    )
+    args = parser.parse_args()
+    config = load_config(args.config)
+
+    # Import lazily so importing src.data from training/evaluation never loads
+    # RXNFP. The CLI intentionally rebuilds all split artifacts on every run,
+    # ensuring that changes to split_method, split_ratios or seed cannot leave
+    # stale cache metadata behind.
+    from .rxnfp_features import precompute_rxnfp
+
+    precompute_rxnfp(config)
+    print(
+        json.dumps(
+            inspect_data(config, require_embeddings=True),
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
+
+
+# Backwards-compatible import for existing user code.
+SuzukiTaskDataModule = ReactionTaskDataModule

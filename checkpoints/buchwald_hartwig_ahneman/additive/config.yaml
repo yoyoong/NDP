@@ -1,0 +1,93 @@
+seed: 42
+
+data:
+  # Available: buchwald_hartwig_ahneman/buchwald_hartwig_rinehart/
+  #            deoxyfluorination_nielsen/suzuki_miyaura_perera.
+  dataset: buchwald_hartwig_ahneman
+  # Ahneman supports substrate/additive/ligand/base; additive tests unseen additives.
+  task_axis: additive
+  min_task_size: 1
+  split_ratios: [0.227, 0.045, 0.728]
+  context_percentages: [0, 2.5, 5, 10, 20]
+  min_context: 0
+  include_context_in_target: true
+  task_batch_size: 8
+  num_workers: 0
+
+rxnfp:
+  embedding_dim: 256
+  model_name: bert_ft
+  batch_size: 32
+  # CPU is the safest portable default on the shared host.
+  force_cpu: true
+
+model:
+  hidden_dim: 128
+  num_heads: 8
+  context_layers: 4
+  target_layers: 4
+  mean_layers: 2
+  dropout: 0.10
+  condition_embedding_dims:
+    electrophile: 64
+    catalyst: 64
+    ligand: 64
+    base: 64
+    solvent: 64
+    additive: 64
+  time_embedding_dim: 64
+
+diffusion:
+  steps: 100
+  beta_start: 0.0001
+  beta_end: 0.02
+  # A 100-step linear 1e-4..0.02 schedule ends at alpha_bar=0.364 and is not
+  # close to N(0,I). Cosine reaches alpha_bar~2e-7 at the same step count.
+  schedule: cosine
+  sampling_steps: 100
+  ddim_eta: 0.5
+  clip_denoised: true
+  center_yields: true
+  inpaint_context: true
+  recenter_samples_to_mean: false
+  context_mean_shrinkage: 0.0
+
+training:
+  # Restrict visibility before importing torch. This avoids CUDA initialization
+  # failures when one GPU on a shared host is unavailable.
+  cuda_visible_devices: "6"
+  lr: 0.0001
+  weight_decay: 0.0001
+  max_epochs: 500
+  patience: 50
+  accelerator: auto
+  devices: 1
+  precision: 32-true
+  gradient_clip_val: 1.0
+  log_every_n_steps: 1
+  mean_loss_weight: 1.0
+  validation_draws: 100 # 6
+
+logging:
+  wandb:
+    enabled: true
+    project: test
+    name: NDP-Ahneman-additive
+    mode: online
+    save_dir: null
+
+evaluation:
+  cuda_visible_devices: "0"
+  context_percentages: [0, 2.5, 5, 10, 20]
+  repeats: 5
+  # Shrink the observed mean residual toward zero; unlike a free affine fit this
+  # remains stable for K=5 while allowing larger context sets to calibrate a task.
+  # Validation-selected default. Set >0 only after tuning on validation tasks.
+  num_samples: 50
+  sample_batch_size: 10
+  sampling_steps: 100
+  interval_level: 0.95
+  variance_floor: 0.0001
+  # Normalized yield cutoff: reactions with yield < 0.20 are treated as infeasible.
+  feasibility_yield_threshold: 0.20
+  device: auto
