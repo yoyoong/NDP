@@ -1,20 +1,30 @@
 seed: 42
 
+logging:
+  wandb:
+    enabled: true
+    project: test
+    name: buchwald_hartwig_ahneman.substrate.pointwise
+    mode: online
+    save_dir: null
+
 data:
   # Available: buchwald_hartwig_ahneman/buchwald_hartwig_rinehart/
-  #            deoxyfluorination_nielsen/suzuki_miyaura_perera.
+  #            deoxyfluorination_nielsen/suzuki_miyaura_perera/
+  #            reaxys_multicondi_yield.
   dataset: buchwald_hartwig_ahneman
-  # Ahneman supports substrate/additive/ligand/base/random.
   split_method: substrate
+  pointwise_mode: false
   min_task_size: 1
   # If val is 0, train remains unchanged and val is a random 10% subset of train.
-  split_ratios: [0.7, 0.15, 0.15]
-  # Used only by task-level split methods; random mode has no context.
-  context_percentages: [1.25, 2.5, 5, 10, 20, 40]
-  min_context: 0
+  split_ratios: [0.6, 0.2, 0.2]
+  # Reaxys task training uses no observed yields as context (always K=0).
+  use_context: true
+  context_percentages: [0, 1.25, 2.5, 5, 10, 20, 40]
+  min_context: 1
   include_context_in_target: true
   task_batch_size: 1
-  row_batch_size: 32
+  row_batch_size: 64
   num_workers: 0
 
 rxnfp:
@@ -33,6 +43,7 @@ model:
   dropout: 0.10
   condition_embedding_dims:
     electrophile: 64
+    reagent: 64
     catalyst: 64
     ligand: 64
     base: 64
@@ -58,7 +69,7 @@ diffusion:
 training:
   # Restrict visibility before importing torch. This avoids CUDA initialization
   # failures when one GPU on a shared host is unavailable.
-  cuda_visible_devices: "6"
+  cuda_visible_devices: "0"
   lr: 0.0001
   weight_decay: 0.0001
   max_epochs: 500
@@ -69,19 +80,11 @@ training:
   gradient_clip_val: 1.0
   log_every_n_steps: 1
   mean_loss_weight: 1.0
-  validation_draws: 100 # 6
-
-logging:
-  wandb:
-    enabled: true
-    project: test
-    name: NDP-Ahneman-additive
-    mode: online
-    save_dir: null
+  validation_draws: 1
 
 evaluation:
   cuda_visible_devices: "0"
-  # Ignored by random pointwise evaluation.
+  # Reaxys evaluation predicts every target without observed context yields.
   context_percentages: [0, 2.5, 5, 10, 20]
   repeats: 5
   # Shrink the observed mean residual toward zero; unlike a free affine fit this

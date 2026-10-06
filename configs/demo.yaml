@@ -1,22 +1,30 @@
 seed: 42
 
+logging:
+  wandb:
+    enabled: true
+    project: test
+    name: suzuki_miyaura_perera.random.30_70
+    mode: online
+    save_dir: null
+
 data:
   # Available: buchwald_hartwig_ahneman/buchwald_hartwig_rinehart/
   #            deoxyfluorination_nielsen/suzuki_miyaura_perera/
   #            reaxys_multicondi_yield.
-  dataset: reaxys_multicondi_yield
-  # Reaxys supports reaction-task splitting and random row splitting.
-  split_method: reaction
-  use_context: false
+  dataset: suzuki_miyaura_perera
+  split_method: random
+  pointwise_mode: true
   min_task_size: 1
   # If val is 0, train remains unchanged and val is a random 10% subset of train.
-  split_ratios: [0.6, 0.2, 0.2]
+  split_ratios: [0.3, 0, 0.7]
   # Reaxys task training uses no observed yields as context (always K=0).
-  context_percentages: [0]
-  min_context: 0
+  use_context: true
+  context_percentages: [0, 1.25, 2.5, 5, 10, 20, 40]
+  min_context: 1
   include_context_in_target: true
-  task_batch_size: 64
-  row_batch_size: 256
+  task_batch_size: 1
+  row_batch_size: 64
   num_workers: 0
 
 rxnfp:
@@ -61,7 +69,7 @@ diffusion:
 training:
   # Restrict visibility before importing torch. This avoids CUDA initialization
   # failures when one GPU on a shared host is unavailable.
-  cuda_visible_devices: "6"
+  cuda_visible_devices: "0"
   lr: 0.0001
   weight_decay: 0.0001
   max_epochs: 500
@@ -74,19 +82,11 @@ training:
   mean_loss_weight: 1.0
   validation_draws: 1
 
-logging:
-  wandb:
-    enabled: true
-    project: test
-    name: NDP-Reaxys-MultiCondi-Yield
-    mode: online
-    save_dir: null
-
 evaluation:
   cuda_visible_devices: "0"
   # Reaxys evaluation predicts every target without observed context yields.
-  context_percentages: [0]
-  repeats: 1
+  context_percentages: [0, 2.5, 5, 10, 20]
+  repeats: 5
   # Shrink the observed mean residual toward zero; unlike a free affine fit this
   # remains stable for K=5 while allowing larger context sets to calibrate a task.
   # Validation-selected default. Set >0 only after tuning on validation tasks.

@@ -24,11 +24,8 @@ def _build_loggers(
 ) -> tuple[Any, bool, str]:
     """Create the local CSV logger and, by default, a W&B logger."""
     local_logger = lightning_loggers.CSVLogger(save_dir=str(checkpoint_dir / "logs"), name="ndp")
-    data_cfg = config.get("data")
-    dataset = data_cfg.get("dataset")
-    split_method = data_cfg.get("split_method")
-    run_name = f"NDP.{dataset}.{split_method}"
     wandb_cfg = config.get("logging").get("wandb")
+    run_name = str(wandb_cfg.get("name", "test"))
     mode = str(wandb_cfg.get("mode", "online"))
     os.environ["WANDB_MODE"] = mode
     os.environ.pop("WANDB_DISABLED", None)
@@ -47,6 +44,10 @@ def _build_loggers(
         job_type="train",
         config=config,
     )
+    wandb_run = wandb_logger.experiment
+    wandb_run.save("src/**/*.py", base_path=".")
+    wandb_run.save("configs/*.yml", base_path=".")
+
     return [local_logger, wandb_logger], True, mode
 
 
@@ -108,7 +109,7 @@ def main() -> None:
     shutil.copy2(args.config, checkpoint_dir / "config.yaml")
     checkpoint = callbacks.ModelCheckpoint(
         dirpath=checkpoint_dir,
-        filename="best",
+        filename=config.get("logging").get("wandb").get("name", "best"),
         monitor="val/loss",
         mode="min",
         save_top_k=1,

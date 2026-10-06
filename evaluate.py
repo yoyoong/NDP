@@ -635,54 +635,87 @@ def _pointwise_metric_row(
 
 def _make_pointwise_plots(
     predictions: pd.DataFrame,
-    summary: Mapping[str, Any],
+    summary: pd.DataFrame,
     output: Path,
     feasibility_yield_threshold: float,
+    split_method: str,
 ) -> None:
-    truth = predictions["true_yield"].to_numpy()
-    predicted = predictions["prediction_mean"].to_numpy()
-    fig, ax = plt.subplots(figsize=(6.0, 5.5))
-    ax.scatter(truth, predicted, s=12, alpha=0.35, edgecolors="none")
-    ax.plot([0, 1], [0, 1], "k--", linewidth=1)
-    ax.text(
-        0.04,
-        0.96,
-        f"R² = {summary['r2']:.3f}\nMAE = {summary['mae']:.3f}\n"
-        f"RMSE = {summary['rmse']:.3f}\nn = {len(predictions):,}",
-        transform=ax.transAxes,
-        va="top",
-        bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.85},
+    if split_method == "random":
+        plot_groups = [("Pointwise predictions", predictions, summary.iloc[0])]
+    else:
+        plot_groups = [
+            (
+                f"{task_label}\n{task_id}",
+                group,
+                summary[summary["task_id"] == task_id].iloc[0],
+            )
+            for (task_id, task_label), group in predictions.groupby(
+                ["task_id", "task_label"], sort=True
+            )
+        ]
+
+    fig, axes = plt.subplots(
+        len(plot_groups),
+        1,
+        figsize=(6.0, 5.5 * len(plot_groups)),
+        squeeze=False,
     )
-    ax.set(
-        xlabel="True yield",
-        ylabel="Predicted mean yield",
-        xlim=(-0.03, 1.03),
-        ylim=(-0.03, 1.03),
-        title="Pointwise predictions",
-    )
-    ax.set_aspect("equal", adjustable="box")
+    for ax, (title, group, metrics) in zip(axes[:, 0], plot_groups):
+        truth = group["true_yield"].to_numpy()
+        predicted = group["prediction_mean"].to_numpy()
+        ax.scatter(truth, predicted, s=12, alpha=0.35, edgecolors="none")
+        ax.plot([0, 1], [0, 1], "k--", linewidth=1)
+        ax.text(
+            0.04,
+            0.96,
+            f"R² = {metrics['r2']:.3f}\nMAE = {metrics['mae']:.3f}\n"
+            f"RMSE = {metrics['rmse']:.3f}\nn = {len(group):,}",
+            transform=ax.transAxes,
+            va="top",
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.85},
+        )
+        ax.set(
+            xlabel="True yield",
+            ylabel="Predicted mean yield",
+            xlim=(-0.03, 1.03),
+            ylim=(-0.03, 1.03),
+            title=title,
+        )
+        ax.set_aspect("equal", adjustable="box")
     fig.tight_layout()
     fig.savefig(output / "predicted_vs_true.png", dpi=220)
     plt.close(fig)
 
-    true_feasible = (truth >= feasibility_yield_threshold).astype(np.int64)
-    fig, ax = plt.subplots(figsize=(5.5, 5.0))
-    if np.unique(true_feasible).size == 2:
-        false_positive_rate, true_positive_rate, _ = roc_curve(true_feasible, predicted)
-        ax.plot(false_positive_rate, true_positive_rate, linewidth=2)
-        auc_text = f"{summary['feasibility_auc_roc']:.3f}"
-    else:
-        auc_text = "N/A"
-        ax.text(0.5, 0.5, "ROC undefined: only one true class", ha="center")
-    ax.plot([0, 1], [0, 1], "k--", linewidth=1)
-    ax.set(
-        xlabel="False positive rate",
-        ylabel="True positive rate",
-        xlim=(-0.03, 1.03),
-        ylim=(-0.03, 1.03),
-        title=f"Pointwise feasibility ROC (AUC={auc_text})",
+    fig, axes = plt.subplots(
+        len(plot_groups),
+        1,
+        figsize=(5.5, 5.0 * len(plot_groups)),
+        squeeze=False,
     )
-    ax.set_aspect("equal", adjustable="box")
+    for ax, (title, group, metrics) in zip(axes[:, 0], plot_groups):
+        truth = group["true_yield"].to_numpy()
+        predicted = group["prediction_mean"].to_numpy()
+        true_feasible = (truth >= feasibility_yield_threshold).astype(np.int64)
+        if np.unique(true_feasible).size == 2:
+            false_positive_rate, true_positive_rate, _ = roc_curve(true_feasible, predicted)
+            ax.plot(false_positive_rate, true_positive_rate, linewidth=2)
+            auc_text = f"{metrics['feasibility_auc_roc']:.3f}"
+        else:
+            auc_text = "N/A"
+            ax.text(0.5, 0.5, "ROC undefined: only one true class", ha="center")
+        ax.plot([0, 1], [0, 1], "k--", linewidth=1)
+        ax.set(
+            xlabel="False positive rate",
+            ylabel="True positive rate",
+            xlim=(-0.03, 1.03),
+            ylim=(-0.03, 1.03),
+            title=(
+                f"Pointwise feasibility ROC (AUC={auc_text})"
+                if split_method == "random"
+                else f"{title}\nFeasibility ROC (AUC={auc_text})"
+            ),
+        )
+        ax.set_aspect("equal", adjustable="box")
     fig.tight_layout()
     fig.savefig(output / "feasibility_roc_auc.png", dpi=220)
     plt.close(fig)
@@ -737,16 +770,7 @@ def _evaluate_pointwise(
 
     output.mkdir(parents=True, exist_ok=True)
     predictions = pd.DataFrame(prediction_rows).sort_values("row_id").reset_index(drop=True)
-    summary_row = {
-        "split_method": data.config["data"]["split_method"],
-        "evaluation_unit": "reaction_row",
-        **_pointwise_metric_row(
-            predictions,
-            interval_level,
-            variance_floor,
-            feasibility_yield_threshold,
-        ),
-    }
+    split_method = data.config["data"]["split_method"]
     per_task_rows = []
     for (task_id, task_label), group in predictions.groupby(
         ["task_id", "task_label"], sort=True
@@ -763,15 +787,38 @@ def _evaluate_pointwise(
                 ),
             }
         )
-    summary = pd.DataFrame([summary_row])
+    per_task = pd.DataFrame(per_task_rows)
+    if split_method == "random":
+        summary = pd.DataFrame(
+            [
+                {
+                    "split_method": split_method,
+                    "evaluation_unit": "reaction_row",
+                    **_pointwise_metric_row(
+                        predictions,
+                        interval_level,
+                        variance_floor,
+                        feasibility_yield_threshold,
+                    ),
+                }
+            ]
+        )
+    else:
+        summary = per_task.copy()
+        summary.insert(0, "evaluation_unit", "reaction_row")
+        summary.insert(0, "split_method", split_method)
     predictions.to_csv(output / "predictions.csv", index=False)
-    pd.DataFrame(per_task_rows).to_csv(output / "metrics_by_task.csv", index=False)
+    per_task.to_csv(output / "metrics_by_task.csv", index=False)
     pd.DataFrame(
         {"note": ["pointwise evaluation uses no context observations"]}
     ).to_csv(output / "contexts.csv", index=False)
     summary.to_csv(output / "metrics_summary.csv", index=False)
     _make_pointwise_plots(
-        predictions, summary_row, output, feasibility_yield_threshold
+        predictions,
+        summary,
+        output,
+        feasibility_yield_threshold,
+        split_method,
     )
     print("\n", summary.to_string(index=False))
     print(f"Saved pointwise evaluation outputs to {output}")
