@@ -29,6 +29,7 @@ PREDEFINED_SPLIT_COLUMN = "__predefined_split"
 PREDEFINED_SOURCE_ROW_COLUMN = "__predefined_source_row"
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
+DATASET_DIR = Path("/home/hongyuyang_cluster/dataset/")
 HTE_DIR = Path("/home/hongyuyang_cluster/dataset/HTE")
 
 COMMON_COLUMN_ALIASES: Dict[str, List[str]] = {
@@ -159,7 +160,7 @@ DATASETS: Dict[str, Dict[str, Any]] = {
     "reaxys_multicondi_yield": {
         "aliases": ["reaxys", "reaxys_multicondi", "reaxys-multicondi-yield"],
         "processor": "reaxys_multicondi_yield",
-        "raw_data": HTE_DIR / "Reaxys-MultiCondi-Yield" / "Reaxys-MultiCondi-Yield.csv",
+        "raw_data": DATASET_DIR / "Reaxys-MultiCondi-Yield" / "Reaxys-MultiCondi-Yield.csv",
         "default_task_axis": "reaction",
         # Keep reaction-task and random-row artefacts separate.  This also
         # prevents checkpoints from the former predefined/pointwise workflow
