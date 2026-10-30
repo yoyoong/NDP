@@ -19,7 +19,7 @@ CUDA_VISIBLE_DEVICES = configure_cuda_from_cli("evaluation")
 import torch
 import torch.nn.functional as F
 
-from src.data import ReactionTaskDataModule, resolve_dataset_config, uses_pointwise_mode
+from src.data import ReactionTaskDataModule, resolve_dataset_config
 from src.metrics import regression_metrics
 from src.model import NeuralDiffusionProcess
 from src.utils import load_config, resolve_device, seed_everything
@@ -74,28 +74,6 @@ def _sample_in_chunks(
                 task,
                 context_indices=context_indices,
                 target_indices=target_indices,
-                num_samples=count,
-                sampling_steps=sampling_steps,
-                eta=eta,
-            ).cpu()
-        )
-    return torch.cat(chunks, dim=0)
-
-
-def _sample_points_in_chunks(
-    model: NeuralDiffusionProcess,
-    batch: Dict[str, Any],
-    num_samples: int,
-    sample_batch_size: int,
-    sampling_steps: int,
-    eta: float,
-) -> torch.Tensor:
-    chunks = []
-    for start in range(0, num_samples, sample_batch_size):
-        count = min(sample_batch_size, num_samples - start)
-        chunks.append(
-            model.sample_points(
-                batch,
                 num_samples=count,
                 sampling_steps=sampling_steps,
                 eta=eta,
@@ -603,229 +581,8 @@ def _make_plots(
     plt.close(fig)
 
 
-def _pointwise_metric_row(
-    predictions: pd.DataFrame,
-    interval_level: float,
-    variance_floor: float,
-    feasibility_yield_threshold: float,
-) -> Dict[str, Any]:
-    truth = predictions["true_yield"].to_numpy()
-    predicted = predictions["prediction_mean"].to_numpy()
-    error = predicted - truth
-    variance = np.maximum(predictions["prediction_std"].to_numpy() ** 2, variance_floor)
-    nll = 0.5 * (np.log(2.0 * np.pi * variance) + error**2 / variance)
-    return {
-        "mae": float(np.abs(error).mean()),
-        "rmse": float(np.sqrt(np.mean(error**2))),
-        "r2": _safe_r2(truth, predicted),
-        "gaussian_nll": float(nll.mean()),
-        "interval_coverage": float(
-            ((truth >= predictions["lower"]) & (truth <= predictions["upper"])).mean()
-        ),
-        "mean_interval_width": float(
-            (predictions["upper"] - predictions["lower"]).mean()
-        ),
-        "mean_predictive_std": float(predictions["prediction_std"].mean()),
-        "target_points": int(len(predictions)),
-        "interval_level": interval_level,
-        "feasibility_yield_threshold": feasibility_yield_threshold,
-        **_feasibility_metrics(truth, predicted, feasibility_yield_threshold),
-    }
-
-
-def _make_pointwise_plots(
-    predictions: pd.DataFrame,
-    summary: pd.DataFrame,
-    output: Path,
-    feasibility_yield_threshold: float,
-    split_method: str,
-) -> None:
-    if split_method == "random":
-        plot_groups = [("Pointwise predictions", predictions, summary.iloc[0])]
-    else:
-        plot_groups = [
-            (
-                f"{task_label}\n{task_id}",
-                group,
-                summary[summary["task_id"] == task_id].iloc[0],
-            )
-            for (task_id, task_label), group in predictions.groupby(
-                ["task_id", "task_label"], sort=True
-            )
-        ]
-
-    fig, axes = plt.subplots(
-        len(plot_groups),
-        1,
-        figsize=(6.0, 5.5 * len(plot_groups)),
-        squeeze=False,
-    )
-    for ax, (title, group, metrics) in zip(axes[:, 0], plot_groups):
-        truth = group["true_yield"].to_numpy()
-        predicted = group["prediction_mean"].to_numpy()
-        ax.scatter(truth, predicted, s=12, alpha=0.35, edgecolors="none")
-        ax.plot([0, 1], [0, 1], "k--", linewidth=1)
-        ax.text(
-            0.04,
-            0.96,
-            f"R² = {metrics['r2']:.3f}\nMAE = {metrics['mae']:.3f}\n"
-            f"RMSE = {metrics['rmse']:.3f}\nn = {len(group):,}",
-            transform=ax.transAxes,
-            va="top",
-            bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.85},
-        )
-        ax.set(
-            xlabel="True yield",
-            ylabel="Predicted mean yield",
-            xlim=(-0.03, 1.03),
-            ylim=(-0.03, 1.03),
-            title=title,
-        )
-        ax.set_aspect("equal", adjustable="box")
-    fig.tight_layout()
-    fig.savefig(output / "predicted_vs_true.png", dpi=220)
-    plt.close(fig)
-
-    fig, axes = plt.subplots(
-        len(plot_groups),
-        1,
-        figsize=(5.5, 5.0 * len(plot_groups)),
-        squeeze=False,
-    )
-    for ax, (title, group, metrics) in zip(axes[:, 0], plot_groups):
-        truth = group["true_yield"].to_numpy()
-        predicted = group["prediction_mean"].to_numpy()
-        true_feasible = (truth >= feasibility_yield_threshold).astype(np.int64)
-        if np.unique(true_feasible).size == 2:
-            false_positive_rate, true_positive_rate, _ = roc_curve(true_feasible, predicted)
-            ax.plot(false_positive_rate, true_positive_rate, linewidth=2)
-            auc_text = f"{metrics['feasibility_auc_roc']:.3f}"
-        else:
-            auc_text = "N/A"
-            ax.text(0.5, 0.5, "ROC undefined: only one true class", ha="center")
-        ax.plot([0, 1], [0, 1], "k--", linewidth=1)
-        ax.set(
-            xlabel="False positive rate",
-            ylabel="True positive rate",
-            xlim=(-0.03, 1.03),
-            ylim=(-0.03, 1.03),
-            title=(
-                f"Pointwise feasibility ROC (AUC={auc_text})"
-                if split_method == "random"
-                else f"{title}\nFeasibility ROC (AUC={auc_text})"
-            ),
-        )
-        ax.set_aspect("equal", adjustable="box")
-    fig.tight_layout()
-    fig.savefig(output / "feasibility_roc_auc.png", dpi=220)
-    plt.close(fig)
-
-
-def _evaluate_pointwise(
-    model: NeuralDiffusionProcess,
-    data: ReactionTaskDataModule,
-    device: torch.device,
-    output: Path,
-    num_samples: int,
-    sample_batch_size: int,
-    sampling_steps: int,
-    interval_level: float,
-    variance_floor: float,
-    feasibility_yield_threshold: float,
-    eta: float,
-) -> None:
-    alpha = (1.0 - interval_level) / 2.0
-    prediction_rows: List[Dict[str, Any]] = []
-    with torch.no_grad():
-        for original_batch in data.test_dataloader():
-            batch = move_task_to_device(original_batch, device)
-            samples = _sample_points_in_chunks(
-                model,
-                batch,
-                num_samples,
-                sample_batch_size,
-                sampling_steps,
-                eta,
-            ).numpy()
-            truth = batch["y"].reshape(-1).cpu().numpy()
-            mean = samples.mean(axis=0)
-            std = samples.std(axis=0)
-            lower = np.quantile(samples, alpha, axis=0)
-            upper = np.quantile(samples, 1.0 - alpha, axis=0)
-            for index in range(len(truth)):
-                prediction_rows.append(
-                    {
-                        "sample_id": batch["sample_id"][index],
-                        "task_id": batch["task_id"][index],
-                        "task_label": batch["task_label"][index],
-                        "row_id": int(batch["row_id"][index].item()),
-                        "condition": batch["condition_label"][index],
-                        "true_yield": float(truth[index]),
-                        "prediction_mean": float(mean[index]),
-                        "prediction_std": float(std[index]),
-                        "lower": float(lower[index]),
-                        "upper": float(upper[index]),
-                    }
-                )
-
-    output.mkdir(parents=True, exist_ok=True)
-    predictions = pd.DataFrame(prediction_rows).sort_values("row_id").reset_index(drop=True)
-    split_method = data.config["data"]["split_method"]
-    per_task_rows = []
-    for (task_id, task_label), group in predictions.groupby(
-        ["task_id", "task_label"], sort=True
-    ):
-        per_task_rows.append(
-            {
-                "task_id": task_id,
-                "task_label": task_label,
-                **_pointwise_metric_row(
-                    group,
-                    interval_level,
-                    variance_floor,
-                    feasibility_yield_threshold,
-                ),
-            }
-        )
-    per_task = pd.DataFrame(per_task_rows)
-    if split_method == "random":
-        summary = pd.DataFrame(
-            [
-                {
-                    "split_method": split_method,
-                    "evaluation_unit": "reaction_row",
-                    **_pointwise_metric_row(
-                        predictions,
-                        interval_level,
-                        variance_floor,
-                        feasibility_yield_threshold,
-                    ),
-                }
-            ]
-        )
-    else:
-        summary = per_task.copy()
-        summary.insert(0, "evaluation_unit", "reaction_row")
-        summary.insert(0, "split_method", split_method)
-    predictions.to_csv(output / "predictions.csv", index=False)
-    per_task.to_csv(output / "metrics_by_task.csv", index=False)
-    pd.DataFrame(
-        {"note": ["pointwise evaluation uses no context observations"]}
-    ).to_csv(output / "contexts.csv", index=False)
-    summary.to_csv(output / "metrics_summary.csv", index=False)
-    _make_pointwise_plots(
-        predictions,
-        summary,
-        output,
-        feasibility_yield_threshold,
-        split_method,
-    )
-    print("\n", summary.to_string(index=False))
-    print(f"Saved pointwise evaluation outputs to {output}")
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate pointwise or task-level NDP models")
+    parser = argparse.ArgumentParser(description="Evaluate set-conditioned NDP models with optional few-shot fine-tuning")
     parser.add_argument("--config", default="configs/demo.yaml")
     parser.add_argument("--checkpoint", default=None)
     parser.add_argument("--output-dir", default=None)
@@ -862,31 +619,6 @@ def main() -> None:
     eta = float(config["diffusion"].get("ddim_eta", 1.0))
     alpha = (1.0 - interval_level) / 2.0
     output = Path(args.output_dir or config["paths"]["output_dir"])
-
-    pointwise_mode = uses_pointwise_mode(config)
-    checkpoint_pointwise = bool(getattr(model, "pointwise_mode", False))
-    if pointwise_mode != checkpoint_pointwise:
-        raise ValueError(
-            "Checkpoint/data mode mismatch: this dataset requires pointwise_mode="
-            f"{pointwise_mode}, but the checkpoint stores pointwise_mode={checkpoint_pointwise}."
-        )
-    if pointwise_mode:
-        if args.finetune:
-            raise ValueError("--finetune is unavailable for pointwise evaluation")
-        _evaluate_pointwise(
-            model,
-            data,
-            device,
-            output,
-            num_samples,
-            sample_batch_size,
-            sampling_steps,
-            interval_level,
-            variance_floor,
-            feasibility_yield_threshold,
-            eta,
-        )
-        return
 
     use_context = bool(config["data"].get("use_context", True))
     if use_context:

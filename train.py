@@ -12,7 +12,7 @@ CUDA_VISIBLE_DEVICES = configure_cuda_from_cli("training")
 
 import torch
 
-from src.data import ReactionTaskDataModule, resolve_dataset_config, uses_pointwise_mode
+from src.data import ReactionTaskDataModule, resolve_dataset_config
 from src.model import NeuralDiffusionProcess
 from src.utils import lightning_imports, load_config, seed_everything
 
@@ -78,9 +78,8 @@ def main() -> None:
 
     data = ReactionTaskDataModule(config)
     data.setup("fit")
-    pointwise_mode = uses_pointwise_mode(config)
     use_context = bool(config["data"].get("use_context", True))
-    if pointwise_mode or not use_context:
+    if not use_context:
         context_percentages = [0.0]
     else:
         context_percentages = [
@@ -101,7 +100,6 @@ def main() -> None:
         context_ratios=[value / 100.0 for value in context_percentages],
         min_context=int(config["data"]["min_context"]) if use_context else 0,
         include_context_in_target=bool(config["data"].get("include_context_in_target", True)),
-        pointwise_mode=pointwise_mode,
     )
 
     checkpoint_dir = Path(args.checkpoint_dir or config["paths"]["checkpoint_dir"])

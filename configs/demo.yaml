@@ -4,7 +4,7 @@ logging:
   wandb:
     enabled: true
     project: test
-    name: suzuki_miyaura_perera.random.30_70
+    name: buchwald_hartwig_ahneman.random.0.05
     mode: online
     save_dir: null
 
@@ -12,19 +12,18 @@ data:
   # Available: buchwald_hartwig_ahneman/buchwald_hartwig_rinehart/
   #            deoxyfluorination_nielsen/suzuki_miyaura_perera/
   #            reaxys_multicondi_yield.
-  dataset: suzuki_miyaura_perera
+  dataset: buchwald_hartwig_ahneman
+  # random pools all rows in each split into one Global Task for few-shot learning.
   split_method: random
-  pointwise_mode: true
-  min_task_size: 1
+  min_task_size: 10
   # If val is 0, train remains unchanged and val is a random 10% subset of train.
-  split_ratios: [0.3, 0, 0.7]
-  # Reaxys task training uses no observed yields as context (always K=0).
+  split_ratios: [0.05, 0, 0.95]
+  # Reaxys reaction-task training defaults to K=0; random supports context.
   use_context: true
-  context_percentages: [0, 1.25, 2.5, 5, 10, 20, 40]
-  min_context: 1
+  context_percentages: [0] # [0, 1.25, 2.5, 5, 10, 20, 40]
+  min_context: 0
   include_context_in_target: true
   task_batch_size: 1
-  row_batch_size: 64
   num_workers: 0
 
 rxnfp:
@@ -70,7 +69,7 @@ training:
   # Restrict visibility before importing torch. This avoids CUDA initialization
   # failures when one GPU on a shared host is unavailable.
   cuda_visible_devices: "0"
-  lr: 0.0001
+  lr: 0.001
   weight_decay: 0.0001
   max_epochs: 500
   patience: 50
@@ -79,13 +78,13 @@ training:
   precision: 32-true
   gradient_clip_val: 1.0
   log_every_n_steps: 1
-  mean_loss_weight: 1.0
+  mean_loss_weight: 10.0
   validation_draws: 1
 
 evaluation:
   cuda_visible_devices: "0"
   # Reaxys evaluation predicts every target without observed context yields.
-  context_percentages: [0, 2.5, 5, 10, 20]
+  context_percentages: [0] # [0, 2.5, 5, 10, 20]
   repeats: 5
   # Shrink the observed mean residual toward zero; unlike a free affine fit this
   # remains stable for K=5 while allowing larger context sets to calibrate a task.

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, Mapping, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -69,7 +69,6 @@ class NeuralDiffusionProcess(pl.LightningModule):
         context_ratios: Sequence[float],
         min_context: int = 3,
         include_context_in_target: bool = True,
-        pointwise_mode: bool = False,
     ):
         super().__init__()
         # Plain containers make checkpoint restoration independent of the YAML loader.
@@ -128,7 +127,6 @@ class NeuralDiffusionProcess(pl.LightningModule):
         self.context_ratios = context_ratios
         self.min_context = int(min_context)
         self.include_context_in_target = bool(include_context_in_target)
-        self.pointwise_mode = bool(pointwise_mode)
         self.learning_rate = float(training_cfg["lr"])
         self.weight_decay = float(training_cfg.get("weight_decay", 0.0))
         self.validation_draws = int(training_cfg.get("validation_draws", 1))
@@ -138,11 +136,6 @@ class NeuralDiffusionProcess(pl.LightningModule):
 
     def _encode_task_x(self, task: Mapping[str, Any]) -> torch.Tensor:
         return self.condition_encoder(task["rxnfp"], task["categorical"], task["continuous"])
-
-    def _encode_point_batch(self, batch: Mapping[str, Any]) -> torch.Tensor:
-        return self.condition_encoder(
-            batch["rxnfp"], batch["categorical"], batch["continuous"]
-        )
 
     def _to_diffusion_y(self, y: torch.Tensor) -> torch.Tensor:
         return y * 2.0 - 1.0 if self.center_yields else y
@@ -166,7 +159,7 @@ class NeuralDiffusionProcess(pl.LightningModule):
         target_indices: torch.Tensor,
         timestep: torch.Tensor,
         noise: torch.Tensor | None = None,
-    ) -> Tensor | dict[str, Tensor]:
+    ) -> Dict[str, Tensor]:
         x = self._encode_task_x(task)
         y = task["y"]
         x_context = x[context_indices].unsqueeze(0)
@@ -181,10 +174,11 @@ class NeuralDiffusionProcess(pl.LightningModule):
         )
         predicted_noise = self.denoiser(noisy_y, x_target, timestep, context)
         diffusion_loss = F.mse_loss(predicted_noise, noise)
-        if self.mean_loss_weight <= 0.0:
-            return diffusion_loss
-        predicted_mean = self.mean_predictor(x_target, context) # Deterministic module
-        mean_loss = F.mse_loss(predicted_mean, y0)
+        if self.mean_loss_weight > 0.0:
+            predicted_mean = self.mean_predictor(x_target, context)
+            mean_loss = F.mse_loss(predicted_mean, y0)
+        else:
+            mean_loss = diffusion_loss.new_zeros(())
 
         loss = diffusion_loss + self.mean_loss_weight * mean_loss
         return {
@@ -193,59 +187,13 @@ class NeuralDiffusionProcess(pl.LightningModule):
             'mean_loss': mean_loss
         }
 
-    def training_task_loss(self, task: Mapping[str, Any]) -> Tensor | dict[str, Tensor]:
+    def training_task_loss(self, task: Mapping[str, Any]) -> Dict[str, Tensor]:
         y = task["y"]
-        if self.pointwise_mode:
-            context_indices = torch.empty(0, dtype=torch.long, device=y.device)
-            target_indices = torch.arange(len(y), device=y.device)
-        else:
-            context_indices, target_indices = self._draw_context_target(len(y), y.device)
+        context_indices, target_indices = self._draw_context_target(len(y), y.device)
         timestep = torch.randint(self.diffusion.steps, (1,), device=y.device)
         return self.loss_for_indices(task, context_indices, target_indices, timestep)
 
-    def pointwise_loss(
-        self,
-        batch: Mapping[str, Any],
-        timestep: torch.Tensor,
-        noise: torch.Tensor | None = None,
-    ) -> Dict[str, Tensor]:
-        """Vectorized no-context loss for independent reaction rows."""
-        x = self._encode_point_batch(batch).unsqueeze(1)
-        y0 = self._to_diffusion_y(batch["y"].reshape(-1, 1)).unsqueeze(1)
-        noisy_y, noise = self.diffusion.q_sample(y0, timestep, noise=noise)
-        predicted_noise = self.denoiser(noisy_y, x, timestep, None)
-        diffusion_loss = F.mse_loss(predicted_noise, noise)
-        if self.mean_loss_weight > 0.0:
-            predicted_mean = self.mean_predictor(x, None)
-            mean_loss = F.mse_loss(predicted_mean, y0)
-        else:
-            mean_loss = diffusion_loss.new_zeros(())
-        return {
-            "loss": diffusion_loss + self.mean_loss_weight * mean_loss,
-            "diffusion_loss": diffusion_loss,
-            "mean_loss": mean_loss,
-        }
-
     def training_step(self, batch: Any, batch_idx: int) -> torch.Tensor:
-        if self.pointwise_mode:
-            batch_size = int(batch["y"].shape[0])
-            timestep = torch.randint(
-                self.diffusion.steps, (batch_size,), device=batch["y"].device
-            )
-            output = self.pointwise_loss(batch, timestep)
-            self.log_dict(
-                {
-                    "train/loss": output["loss"],
-                    "train/diffusion_loss": output["diffusion_loss"],
-                    "train/mean_loss": output["mean_loss"],
-                },
-                on_step=True,
-                on_epoch=False,
-                prog_bar=True,
-                batch_size=batch_size,
-            )
-            return output["loss"]
-
         task_outputs = [self.training_task_loss(task) for task in batch]
         loss = torch.stack([output["loss"] for output in task_outputs]).mean()
         diffusion_loss = torch.stack([output["diffusion_loss"] for output in task_outputs]).mean()
@@ -260,7 +208,7 @@ class NeuralDiffusionProcess(pl.LightningModule):
         )
         return loss
 
-    def validation_task_loss(self, task: Mapping[str, Any], draw: int) -> Tensor | dict[str, Tensor]:
+    def validation_task_loss(self, task: Mapping[str, Any], draw: int) -> Dict[str, Tensor]:
         y = task["y"]
         generator = torch.Generator(device=y.device)
         task_seed = int(str(task["task_id"]).split("_")[-1][:8], 16)
@@ -280,34 +228,6 @@ class NeuralDiffusionProcess(pl.LightningModule):
         return self.loss_for_indices(task, context_indices, target_indices, timestep, noise)
 
     def validation_step(self, batch: Any, batch_idx: int) -> torch.Tensor:
-        if self.pointwise_mode:
-            batch_size = int(batch["y"].shape[0])
-            timestep = torch.full(
-                (batch_size,),
-                self.diffusion.steps // 2,
-                dtype=torch.long,
-                device=batch["y"].device,
-            )
-            generator = torch.Generator(device=batch["y"].device)
-            generator.manual_seed(17_029 + batch_idx)
-            target_shape = (batch_size, 1, 1)
-            noise = torch.randn(
-                target_shape,
-                generator=generator,
-                device=batch["y"].device,
-                dtype=batch["y"].dtype,
-            )
-            output = self.pointwise_loss(batch, timestep, noise)
-            self.log(
-                "val/loss",
-                output["loss"],
-                on_step=False,
-                on_epoch=True,
-                prog_bar=True,
-                batch_size=batch_size,
-            )
-            return output["loss"]
-
         task_outputs = [self.validation_task_loss(task, draw) for task in batch
             for draw in range(self.validation_draws)
         ]
@@ -393,38 +313,3 @@ class NeuralDiffusionProcess(pl.LightningModule):
         if calibrated_mean is not None:
             samples = samples - samples.mean(dim=0, keepdim=True) + calibrated_mean
         return samples.clamp(0.0, 1.0).squeeze(-1)
-
-    @torch.no_grad()
-    def sample_points(
-        self,
-        batch: Mapping[str, Any],
-        num_samples: int,
-        sampling_steps: int,
-        eta: float = 1.0,
-    ) -> torch.Tensor:
-        """Sample independent row-level yields with shape [samples, batch]."""
-        x = self._encode_point_batch(batch)
-        batch_size = x.shape[0]
-        x_target = (
-            x.unsqueeze(0)
-            .expand(num_samples, -1, -1)
-            .reshape(num_samples * batch_size, 1, -1)
-        )
-
-        def denoise(noisy_y: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
-            return self.denoiser(noisy_y, x_target, timestep, None)
-
-        samples = self.diffusion.sample(
-            denoise_fn=denoise,
-            shape=(num_samples * batch_size, 1, 1),
-            device=x.device,
-            sampling_steps=sampling_steps,
-            eta=eta,
-        )
-        samples = self._from_diffusion_y(samples.reshape(num_samples, batch_size))
-        if self.recenter_samples_to_mean:
-            deterministic_mean = self._from_diffusion_y(
-                self.mean_predictor(x.unsqueeze(1), None).reshape(batch_size)
-            )
-            samples = samples - samples.mean(dim=0, keepdim=True) + deterministic_mean
-        return samples.clamp(0.0, 1.0)

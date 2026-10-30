@@ -14,13 +14,15 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader, Dataset, default_collate
+from torch.utils.data import DataLoader, Dataset
 
 from .utils import lightning_imports, load_config
 
 pl, _, _ = lightning_imports()
 
 MISSING_CATEGORY = "__NONE__"
+GLOBAL_TASK_LABEL = "Global Task"
+GLOBAL_TASK_ID = "task_" + hashlib.sha1(GLOBAL_TASK_LABEL.encode("utf-8")).hexdigest()[:12]
 SPLIT_NAMES = ("train", "val", "test")
 ZERO_VAL_TRAIN_SAMPLE_RATE = 0.10
 PREDEFINED_SPLIT_COLUMN = "__predefined_split"
@@ -224,10 +226,11 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
                 f"supports data.split_method={default_task_axis!r}"
             )
         data["predefined_split"] = True
-        data["pointwise_mode"] = bool(spec.get("pointwise_mode", True))
     else:
         data.setdefault("predefined_split", False)
-        data.setdefault("pointwise_mode", split_method == "random")
+    # Legacy row-level settings no longer control task construction.
+    data.pop("pointwise_mode", None)
+    data.pop("row_batch_size", None)
     data.setdefault(
         "train_only_categorical_vocab",
         bool(spec.get("train_only_categorical_vocab", False)),
@@ -236,7 +239,9 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         "pooled_task_evaluation",
         bool(spec.get("pooled_task_evaluation", False)),
     )
-    data.setdefault("use_context", bool(spec.get("use_context", True)))
+    data.setdefault(
+        "use_context", split_method == "random" or bool(spec.get("use_context", True))
+    )
     # task_axis used to be the public name for the grouping/splitting method.
     # Do not propagate it into newly saved configs, but accept it above so old
     # experiment YAML files continue to work.
@@ -258,11 +263,6 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         data["context_percentages"] = [
             100.0 * float(value) for value in data["context_ratios"]
         ]
-    # Preserve compatibility with configurations created before row-level
-    # random training had its own batch-size setting.
-    if "row_batch_size" not in data and "task_batch_size" in data:
-        data["row_batch_size"] = data["task_batch_size"]
-
     paths = resolved.setdefault("paths", {})
     paths.setdefault("raw_data", str(spec["raw_data"]))
     if spec.get("predefined_split_files") is not None:
@@ -309,16 +309,6 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     )
 
     return resolved
-
-
-def uses_pointwise_mode(config: Mapping[str, Any]) -> bool:
-    """Whether rows, rather than complete tasks, are independent training items."""
-    return bool(
-        config.get("data", {}).get(
-            "pointwise_mode",
-            config.get("data", {}).get("split_method") == "random",
-        )
-    )
 
 
 def _normalise_name(value: str) -> str:
@@ -689,8 +679,10 @@ def load_reaction_frame(config: Mapping[str, Any]) -> Tuple[pd.DataFrame, Dict[s
         lambda text: "task_" + hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
     )
     min_size = int(config["data"].get("min_task_size", 1))
-    sizes = clean.groupby("task_id")["task_id"].transform("size")
-    clean = clean.loc[sizes >= min_size].reset_index(drop=True)
+    if config["data"]["split_method"] != "random":
+        sizes = clean.groupby("task_id")["task_id"].transform("size")
+        clean = clean.loc[sizes >= min_size]
+    clean = clean.reset_index(drop=True)
     if clean.empty:
         raise ValueError(f"No tasks have at least min_task_size={min_size} observations")
     return clean, resolved, continuous
@@ -1121,10 +1113,6 @@ def collate_tasks(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return batch
 
 
-def collate_points(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-    return default_collate(batch)
-
-
 class ReactionTaskDataModule(pl.LightningDataModule):
     def __init__(self, config: Mapping[str, Any]):
         super().__init__()
@@ -1137,7 +1125,6 @@ class ReactionTaskDataModule(pl.LightningDataModule):
         self.split: Dict[str, List[str]] = {}
         self.split_row_counts: Dict[str, int] = {}
         self.tasks: Dict[str, List[Dict[str, Any]]] = {}
-        self.pointwise_mode = uses_pointwise_mode(self.config)
 
     @property
     def vocab_sizes(self) -> Dict[str, int]:
@@ -1149,7 +1136,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
 
     @property
     def batch_size_setting(self) -> str:
-        return "row_batch_size" if self.pointwise_mode else "task_batch_size"
+        return "task_batch_size"
 
     @property
     def batch_size(self) -> int:
@@ -1175,10 +1162,6 @@ class ReactionTaskDataModule(pl.LightningDataModule):
         split_frames = {
             name: frame.iloc[indices].copy()
             for name, indices in row_indices.items()
-        }
-        split = {
-            name: sorted(split_frame["task_id"].unique())
-            for name, split_frame in split_frames.items()
         }
         categorical = self.config["data"]["categorical_conditions"]
         train_rows = split_frames["train"]
@@ -1232,95 +1215,82 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             }
 
         by_split: Dict[str, List[Dict[str, Any]]] = {name: [] for name in SPLIT_NAMES}
-        if self.pointwise_mode:
-            for split_name, split_frame in split_frames.items():
-                for frame_index, row in split_frame.sort_values("source_row").iterrows():
-                    task_id = str(row["task_id"])
-                    continuous_values = [
-                        (
-                            (
-                                float(row[name])
-                                if pd.notna(row[name])
-                                else self.continuous_stats[name]["median"]
-                            )
-                            - self.continuous_stats[name]["mean"]
-                        )
-                        / self.continuous_stats[name]["std"]
-                        for name in continuous
-                    ]
-                    by_split[split_name].append(
-                        {
-                            "sample_id": f"sample_{int(frame_index):08d}",
-                            "task_id": task_id,
-                            "task_label": str(row["task_label"]),
-                            "reaction_core": cores[task_id],
-                            "rxnfp": embeddings[split_name][task_id],
-                            "categorical": {
-                                name: torch.tensor(
-                                    categorical_index(name, str(row[name])), dtype=torch.long
-                                )
-                                for name in categorical
-                            },
-                            "continuous": torch.tensor(
-                                continuous_values, dtype=torch.float32
-                            ),
-                            "y": torch.tensor(float(row["yield"]), dtype=torch.float32),
-                            "row_id": torch.tensor(int(row["source_row"]), dtype=torch.long),
-                            "condition_label": " | ".join(
-                                str(row[name]) for name in categorical
-                            ),
-                        }
+        global_task = self.config["data"]["split_method"] == "random"
+        for split_name, split_frame in split_frames.items():
+            # Keep structural task IDs in the frame/cache for RXNFP lookup,
+            # but pool all rows of each random split into the same model task.
+            groups = (
+                [(GLOBAL_TASK_ID, split_frame)]
+                if global_task
+                else split_frame.groupby("task_id", sort=True)
+            )
+            for task_id, group in groups:
+                if group.empty:
+                    continue
+                group = group.sort_values("source_row").reset_index(drop=True)
+                categorical_indices = {
+                    name: torch.tensor(
+                        [categorical_index(name, value) for value in group[name]],
+                        dtype=torch.long,
                     )
-        else:
-            for split_name, split_frame in split_frames.items():
-                for task_id, group in split_frame.groupby("task_id", sort=True):
-                    group = group.sort_values("source_row").reset_index(drop=True)
-                    categorical_indices = {
-                        name: torch.tensor(
-                            [categorical_index(name, value) for value in group[name]],
-                            dtype=torch.long,
-                        )
-                        for name in categorical
-                    }
-                    if continuous:
-                        continuous_values = np.stack(
+                    for name in categorical
+                }
+                if continuous:
+                    continuous_values = np.stack(
+                        [
+                            (
+                                group[name]
+                                .fillna(self.continuous_stats[name]["median"])
+                                .to_numpy(np.float32)
+                                - self.continuous_stats[name]["mean"]
+                            )
+                            / self.continuous_stats[name]["std"]
+                            for name in continuous
+                        ],
+                        axis=1,
+                    )
+                else:
+                    continuous_values = np.zeros((len(group), 0), dtype=np.float32)
+                first = group.iloc[0]
+                task = {
+                    "task_id": task_id,
+                    "task_label": GLOBAL_TASK_LABEL if global_task else first["task_label"],
+                    "rxnfp": (
+                        torch.stack(
                             [
-                                (
-                                    group[name]
-                                    .fillna(self.continuous_stats[name]["median"])
-                                    .to_numpy(np.float32)
-                                    - self.continuous_stats[name]["mean"]
-                                )
-                                / self.continuous_stats[name]["std"]
-                                for name in continuous
-                            ],
-                            axis=1,
+                                embeddings[split_name][row_task_id]
+                                for row_task_id in group["task_id"]
+                            ]
                         )
-                    else:
-                        continuous_values = np.zeros((len(group), 0), dtype=np.float32)
-                    first = group.iloc[0]
-                    task = {
-                        "task_id": task_id,
-                        "task_label": first["task_label"],
-                        "reaction_core": cores[task_id],
-                        "rxnfp": embeddings[split_name][task_id],
-                        "categorical": categorical_indices,
-                        "continuous": torch.tensor(continuous_values, dtype=torch.float32),
-                        "y": torch.tensor(group["yield"].to_numpy(np.float32)).unsqueeze(-1),
-                        "row_id": torch.tensor(
-                            pd.to_numeric(group["source_row"]).to_numpy(np.int64)
-                        ),
-                        "condition_labels": group[categorical]
-                        .astype(str)
-                        .agg(" | ".join, axis=1)
-                        .tolist(),
-                    }
-                    by_split[split_name].append(task)
+                        if global_task
+                        else embeddings[split_name][task_id]
+                    ),
+                    "categorical": categorical_indices,
+                    "continuous": torch.tensor(continuous_values, dtype=torch.float32),
+                    "y": torch.tensor(group["yield"].to_numpy(np.float32)).unsqueeze(-1),
+                    "row_id": torch.tensor(
+                        pd.to_numeric(group["source_row"]).to_numpy(np.int64)
+                    ),
+                    "condition_labels": group[categorical]
+                    .astype(str)
+                    .agg(" | ".join, axis=1)
+                    .tolist(),
+                }
+                if global_task:
+                    task["reaction_cores"] = [
+                        cores[row_task_id] for row_task_id in group["task_id"]
+                    ]
+                else:
+                    task["reaction_core"] = cores[task_id]
+                by_split[split_name].append(task)
 
         self.frame = frame
         self.resolved_columns = resolved
         self.continuous_columns = continuous
-        self.split = split
+        self.split = {
+            name: [task["task_id"] for task in tasks]
+            for name, tasks in by_split.items()
+        }
         self.split_row_counts = {name: len(indices) for name, indices in row_indices.items()}
         self.tasks = by_split
 
@@ -1330,7 +1300,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             batch_size=self.batch_size,
             shuffle=shuffle,
             num_workers=int(self.config["data"].get("num_workers", 0)),
-            collate_fn=collate_points if self.pointwise_mode else collate_tasks,
+            collate_fn=collate_tasks,
             persistent_workers=int(self.config["data"].get("num_workers", 0)) > 0,
         )
 
@@ -1354,18 +1324,24 @@ class ReactionTaskDataModule(pl.LightningDataModule):
                 self.split_row_counts[name] / total_rows for name in SPLIT_NAMES
             ]
             effective_ratios = list(requested_ratios)
+        global_task = self.config["data"]["split_method"] == "random"
+        task_sizes = (
+            pd.Series([len(self.frame)])
+            if global_task
+            else self.frame.groupby("task_id").size()
+        )
         return {
             "dataset": self.config["data"]["dataset"],
             "split_method": self.config["data"]["split_method"],
-            "training_unit": "reaction_row" if self.pointwise_mode else "task",
+            "training_unit": "global_task" if global_task else "task",
             "use_context": bool(self.config["data"].get("use_context", True)),
             "batch_size_setting": self.batch_size_setting,
             "batch_size": self.batch_size,
             "requested_split_ratios": requested_ratios,
             "effective_split_ratios": effective_ratios,
             "rows": len(self.frame),
-            "tasks": int(self.frame["task_id"].nunique()),
-            "task_size": self.frame.groupby("task_id").size().describe().to_dict(),
+            "tasks": int(len(task_sizes)),
+            "task_size": task_sizes.describe().to_dict(),
             "split_task_counts": {name: len(ids) for name, ids in self.split.items()},
             "split_row_counts": self.split_row_counts,
             "split_training_item_counts": {
@@ -1386,6 +1362,10 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
         load_split_embedding_caches(
             config, frame, cores, int(config["rxnfp"]["embedding_dim"])
         )
+    global_task = config["data"]["split_method"] == "random"
+    task_sizes = (
+        pd.Series([len(frame)]) if global_task else frame.groupby("task_id").size()
+    )
     return {
         "dataset": config["data"]["dataset"],
         "split_method": config["data"]["split_method"],
@@ -1393,12 +1373,17 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
         "requested_split_ratios": assignment.requested_ratios,
         "effective_split_ratios": assignment.effective_ratios,
         "rows": len(frame),
-        "tasks": int(frame["task_id"].nunique()),
-        "task_sizes": frame.groupby("task_id").size().describe().to_dict(),
+        "tasks": int(len(task_sizes)),
+        "task_sizes": task_sizes.describe().to_dict(),
         "resolved_columns": resolved,
         "continuous_conditions_used": continuous,
         "split_task_counts": {
-            name: len(assignment.task_ids[name]) for name in SPLIT_NAMES
+            name: (
+                int(bool(assignment.row_indices[name]))
+                if global_task
+                else len(assignment.task_ids[name])
+            )
+            for name in SPLIT_NAMES
         },
         "split_row_counts": {
             name: len(assignment.row_indices[name]) for name in SPLIT_NAMES

@@ -1,16 +1,16 @@
 # Multi-dataset HTE Neural Diffusion Process baseline
 
-这是一个 PyTorch / PyTorch Lightning 的 Neural Diffusion Process（NDP）baseline。task-level 划分用于对训练中从未出现过的 substrate pair 或 reagent task，仅给 K 条 context reactions 后，联合生成其余 condition space 的完整 yield function；`random` 划分则提供常规的逐行条件扩散 baseline。
+这是一个 PyTorch / PyTorch Lightning 的 Neural Diffusion Process（NDP）baseline。task-level 划分用于对训练中从未出现过的 substrate pair 或 reagent task，仅给 K 条 context reactions 后，联合生成其余 condition space 的完整 yield function；`random` 划分则将所有数据视为一个 Global Task，按行划分后在各 split 内进行 context-conditioned few-shot prediction。
 
 ## 数据与防泄漏设计
 
-同时支持 Ahneman Buchwald–Hartwig 数据的 `FullCV_01` sheet：3,955 条反应、15 种 aryl halides、4 种 ligands、3 种 bases 和 22 种 additives（原表缺少 5 个组合）。`split_method: substrate` 使用原来的 15 个底物任务；`split_method: additive` 则把 22 个添加剂作为任务，芳基卤化物/配体/碱作为 task 内条件，用于严格测试 unseen-additive prediction。`split_method: random` 直接按 reaction row 划分、训练和评估；底物 task ID 只保留用于 RXNFP 与分组诊断，不再是训练单位。
+同时支持 Ahneman Buchwald–Hartwig 数据的 `FullCV_01` sheet：3,955 条反应、15 种 aryl halides、4 种 ligands、3 种 bases 和 22 种 additives（原表缺少 5 个组合）。`split_method: substrate` 使用原来的 15 个底物任务；`split_method: additive` 则把 22 个添加剂作为任务，芳基卤化物/配体/碱作为 task 内条件，用于严格测试 unseen-additive prediction。`split_method: random` 按 reaction row 划分，每个 split 的全部行组成同一个 Global Task；原始底物 task ID 只用于查找每行对应的 RXNFP，不再决定模型任务边界。random 不按原始 task 的 `min_task_size` 过滤，保留所有反应行。
 
 Perera Suzuki–Miyaura 数据包含 5,760 条反应、15 个 substrate tasks、每个 task 384 个 condition points。使用 `substrate` 方法时按完整 task 而非 reaction row 切分；仅 `random` 方法按行切分。
 
 Nielsen deoxyfluorination 数据使用 `deoxyfluorination_nielsen` 标签：37 个 alcohols × 5 个 sulfonyl fluorides 构成 185 个 substrate-pair tasks，每个 task 含 4 个 base conditions。默认按 `[0.8, 0.1, 0.1]` 划分为 149/18/18 个 train/val/test tasks，reaction core 为 `alcohol.sulfonyl_fluoride>>fluorinated_product`。
 
-Reaxys-MultiCondi-Yield 数据使用 `reaxys_multicondi_yield` 标签。原始 train/val/test 文件合并为 `Reaxys-MultiCondi-Yield.csv` 后统一重新划分：`split_method: reaction` 把 `can_rxn_smiles` 作为完整 task 划分，`split_method: random` 则按 reaction row 划分；两者均由 `split_ratios` 控制，默认比例为 `[0.6, 0.2, 0.2]`。每行使用 reaction RXNFP 以及 `new_reagent_smi`/`new_catalyst_smi`/`new_solvent_smi` 离散条件预测产率，当前不启用 `new_time`/`new_temperature`。Reaxys 的 `use_context` 固定为 `false`：reaction-task 训练和评估始终使用 K=0，不读取任何已知产率作为 context，整个 task 都是 target；因此该数据集不支持 `--finetune`。reaction-task 的无 context checkpoint 和输出存放在 `reaction/no_context/`，random 模式存放在 `random/`，避免误加载先前使用 context 训练的旧模型。
+Reaxys-MultiCondi-Yield 数据使用 `reaxys_multicondi_yield` 标签。原始 train/val/test 文件合并为 `Reaxys-MultiCondi-Yield.csv` 后统一重新划分：`split_method: reaction` 把 `can_rxn_smiles` 作为完整 task 划分，`split_method: random` 则按 reaction row 划分并组成 Global Task；两者均由 `split_ratios` 控制，默认比例为 `[0.6, 0.2, 0.2]`。每行使用 reaction RXNFP 以及 `new_reagent_smi`/`new_catalyst_smi`/`new_solvent_smi` 离散条件预测产率，当前不启用 `new_time`/`new_temperature`。Reaxys 的 reaction-task 划分默认 `use_context: false`，使用 K=0，不支持 `--finetune`；random 则默认启用 context，可进行 few-shot prediction 和 `--finetune`。显式设置 `use_context: false` 仍可禁用 context。
 
 数据集相关的文件路径、sheet、列 aliases、task 字段和 categorical/continuous conditions 都集中注册在 `src/data.py` 的 `DATASETS`。所有条件的 embedding dimensions 在 `configs/demo.yaml` 的 `model.condition_embedding_dims` 中统一配置；不同数据集只会使用各自所需的条件。数据集只需选择：
 
@@ -39,7 +39,7 @@ electrophile_smiles.nucleophile_smiles>>product_smiles
 
 ## 模型
 
-- `x = task RXNFP + 当前任务轴下启用的 categorical condition embeddings + standardized continuous conditions`
+- `x = RXNFP + 当前任务轴下启用的 categorical condition embeddings + standardized continuous conditions`；普通 task 共享一个 RXNFP，Global Task 则为每行保留对应的 RXNFP。
 - context token：`MLP([x_context, y_context])`，随后使用 4 层、无位置编码的 Transformer encoder，因此对 context 排列保持 equivariance，cross-attention 聚合对排列保持 invariant。
 - target token：`MLP([x_target, noisy_y_target, diffusion_time_embedding])`。
 - 所有 target conditions 先经过 4 层 self-attention，再以 target 为 query、context representations 为 key/value 做 cross-attention。
@@ -48,9 +48,9 @@ electrophile_smiles.nucleophile_smiles>>product_smiles
 - yield 在 diffusion 内部从 `[0,1]` 中心化到 `[-1,1]`；reverse diffusion 把观测 context 作为 known points inpaint，并让它们留在 target self-attention set 内。
 - 一个共享 context encoder 的 deterministic conditional-mean head 用监督 MSE 锚定预测均值，diffusion samples 围绕该 mean 提供 uncertainty。
 - 采样支持完整 100 steps 或缩短的 stochastic DDIM/generalized DDPM schedule。`ddim_eta: 0.5` 保留随机性；多次函数采样给出 mean/std/empirical interval。
-- `split_method: random` 时，每条 reaction row 是一个独立样本，target set 长度为 1；模型跳过 context encoder 与 cross-attention，只使用该行的 RXNFP、categorical/continuous conditions 和 diffusion time，形成标准 pointwise conditional diffusion。
+- `split_method: random` 时，train/val/test 各自包含一个 Global Task，使用相同的 task ID。context encoder、target self-attention 和 cross-attention 均参与训练与预测；context 和 target 只从当前 split 内抽取。
 
-task-level 模式训练时先随机选 task batch，再从 `data.context_percentages` 选择 context 百分比。默认 target 包含整个 condition grid；可用 `include_context_in_target: false` 改为仅 denoise remaining points。数据集注册项 `use_context: false` 会强制训练和评估使用 K=0，当前用于 Reaxys。random 模式的 DataLoader 直接对 reaction rows shuffle/batch，使用 `data.row_batch_size`；其他划分方法使用 `data.task_batch_size`。random 模式忽略所有 context 配置。
+训练时先随机选 task batch，再从 `data.context_percentages` 选择 context 百分比。默认 target 包含整个 condition grid；可用 `include_context_in_target: false` 改为仅 denoise remaining points。`use_context: false` 会让训练和评估使用 K=0。所有划分方法统一使用 `data.task_batch_size`；random 的每个 split 只有一个任务，因此通常设为 1。已删除 `pointwise_mode` 和 `row_batch_size` 参数，旧配置中的这两个字段会被忽略。
 
 ## 文件结构
 
@@ -103,7 +103,7 @@ pip install -r requirements.txt
 所有命令从项目目录执行：
 
 ```bash
-cd /home/hongyuyang_cluster/project/Test/NDP
+cd /home/hongyuyang_cluster/project/NDP
 ```
 
 1. 重新生成 RXNFP embedding、划分 CSV 并检查数据：
@@ -181,15 +181,15 @@ python evaluate.py \
   --checkpoint checkpoints/buchwald_hartwig_ahneman/additive/best.ckpt
 ```
 
-task-level checkpoint 执行 unseen-task few-shot evaluation。random checkpoint 则逐行预测整个 test split，不读取 context percentages/repeats，也不支持 test-time few-shot adaptation。两种模式都不会在 test 数据上更新参数。task-level 模式如需启用 adaptation，可使用：
+task-level checkpoint 执行 unseen-task few-shot evaluation；random checkpoint 在 test split 的 Global Task 内按 `evaluation.context_percentages` 和 `evaluation.repeats` 抽取已观测 context，预测其余行。默认不更新模型参数。两种划分均可用 `--finetune` 在 context 上启用 adaptation：
 
 ```bash
 python evaluate.py \
   --config configs/demo.yaml \
   --checkpoint checkpoints/improved_v2/best.ckpt \
-  --fewshot \
-  --fewshot-steps 100 \
-  --fewshot-lr 1e-3
+  --finetune \
+  --finetune-steps 100 \
+  --finetune-lr 1e-3
 ```
 
 few-shot fine-tuning 对每个 `task × context repeat × context percentage` 独立执行：
@@ -211,11 +211,11 @@ samples_adapted = clip(samples - mean(samples) + mu_target_adapted, 0, 1)
 
 CLI 参数：
 
-- `--fewshot`：启用最后一层 test-time adaptation；
-- `--fewshot-steps`：梯度更新次数，默认 100；
-- `--fewshot-lr`：Adam 学习率，默认 `1e-3`。
+- `--finetune`：启用最后一层 test-time adaptation；
+- `--finetune-steps`：梯度更新次数，默认 100；
+- `--finetune-lr`：Adam 学习率，默认 `1e-3`。
 
-`context=0%` 时没有可用于微调的 yield，因此自动跳过 adaptation，等价于普通 zero-shot 推理。该流程只调整确定性 mean predictor；diffusion denoiser 本身不微调，预测不确定性的形状仍来自原 diffusion samples。`fewshot_steps` 和 `fewshot_lr` 应只在 validation substrate tasks 上选择，不应根据 test metrics 调参。
+`context=0%` 时没有可用于微调的 yield，因此自动跳过 adaptation，等价于普通 zero-shot 推理。该流程只调整确定性 mean predictor；diffusion denoiser 本身不微调，预测不确定性的形状仍来自原 diffusion samples。`finetune_steps` 和 `finetune_lr` 应只在 validation split 上选择，不应根据 test metrics 调参。
 
 评估支持相同的 `--gpu 3` 或 `--cpu` 选项，并默认使用 `evaluation.cuda_visible_devices: "0"`。
 
@@ -245,7 +245,7 @@ task-level 输出包含：
 
 `reaxys_multicondi_yield` 的 task-level 评估采用 pooled 模式：预测仍覆盖每个测试 task，逐点结果和逐 task 指标仍分别写入 `predictions.csv` 与 `metrics_by_task_context.csv`，但绘图和 `metrics_summary.csv` 会合并全部测试 task。`predicted_vs_true.png` 的每个 context 面板使用所有 task 的预测点，不再创建数千行 task 子图，也不生成单独的 `example_task_landscape.png`。
 
-random pointwise 输出为 `predictions.csv`、总体 `metrics_summary.csv`、仅作诊断的 `metrics_by_task.csv`、空 context 说明文件 `contexts.csv`，以及全局 `predicted_vs_true.png` 和 `feasibility_roc_auc.png`。
+random 使用相同的输出格式，task 标记为 `Global Task`；`contexts.csv` 记录实际使用的 context，`metrics_summary.csv` 按 context percentage 汇总，支持比较不同少样本数量下的预测效果。
 
 这里的 NLL 使用采样均值/方差形成的 Gaussian plug-in approximation，并设置 variance floor；coverage 使用采样的 empirical quantiles。它们适合 baseline 诊断，但不能替代严格 likelihood evaluation。
 
@@ -268,7 +268,7 @@ PyTorch 的 `enable_nested_tensor ... norm_first was True` 是 pre-norm Transfor
 
 ## 关键实验解释
 
-在 task-level 模式中，test task IDs 在 embedding 预计算时会有 RXNFP（reaction structure 是可用输入），但它们的任何 yield 都不会进入训练。评估按 test task 样本数的 0%/2.5%/5%/10%/20% 选取 context yields，并预测其余 conditions。这正是要验证的“unseen task + few-shot function recovery”。random 模式不做此过程，只评估独立 test rows。
+在 task-level 模式中，test task IDs 在 embedding 预计算时会有 RXNFP（reaction structure 是可用输入），但它们的任何 yield 都不会进入训练。评估按 test task 样本数的 0%/2.5%/5%/10%/20% 选取 context yields，并预测其余 conditions。这正是要验证的“unseen task + few-shot function recovery”。random 则在同一个 Global Task 的 test 行中进行相同的 context/target 抽样，测试全局任务内的少样本预测；train/val/test 行划分仍保持原有隔离规则。
 
 15 个 tasks 的统计规模很小，2-task test split 的方差会较大。正式结论建议更换多个固定 split seeds 分别训练并汇总，但每个 run 内仍必须严格 task-disjoint；不要把多个 split 的 test tasks 泄漏到同一个模型的训练中。
 
