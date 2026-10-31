@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ import torch
 import yaml
 
 import evaluate
+import train
 from src.data import (
     GLOBAL_TASK_ID,
     GLOBAL_TASK_LABEL,
@@ -89,7 +91,6 @@ class GlobalTaskTests(unittest.TestCase):
                 "beta_end": 0.02,
                 "schedule": "cosine",
                 "inpaint_context": True,
-                "recenter_samples_to_mean": True,
             },
             "training": {"lr": 0.001, "mean_loss_weight": 1.0},
             "evaluation": {
@@ -241,7 +242,7 @@ class GlobalTaskTests(unittest.TestCase):
         config_file.write_text(yaml.safe_dump(self.config))
         with patch("sys.argv", [
             "evaluate.py", "--config", str(config_file), "--checkpoint", str(checkpoint),
-            "--finetune", "--finetune-steps", "2", "--cpu",
+            "--cpu",
         ]), patch(
             "evaluate._sample_in_chunks", wraps=evaluate._sample_in_chunks
         ) as sample, contextlib.redirect_stdout(io.StringIO()):
@@ -256,6 +257,27 @@ class GlobalTaskTests(unittest.TestCase):
         predictions = pd.read_csv(output / "predictions.csv")
         contexts = pd.read_csv(output / "contexts.csv")
         metrics = pd.read_csv(output / "metrics_by_task_context.csv")
+        self.assertIn("base_prediction_mean", predictions)
+        self.assertIn("sample_boundary_fraction", metrics)
+        metadata = json.loads((output / "evaluation_metadata.json").read_text())
+        self.assertEqual(metadata["checkpoint"], str(checkpoint.resolve()))
+        self.assertFalse(metadata["finetune"])
+        summary = pd.read_csv(output / "metrics_summary.csv")
+        self.assertEqual(set(predictions["context_repeat"]), {0, 1})
+        for _, row in metrics.iterrows():
+            group = predictions[
+                (predictions["context_repeat"] == row["context_repeat"])
+                & (predictions["context_percentage"] == row["context_percentage"])
+            ]
+            error = group["prediction_mean"] - group["true_yield"]
+            variance = np.maximum(group["prediction_std"] ** 2, 1e-4)
+            self.assertAlmostEqual(row["mae"], np.abs(error).mean(), places=6)
+            self.assertAlmostEqual(row["rmse"], np.sqrt((error ** 2).mean()), places=6)
+            self.assertAlmostEqual(row["gaussian_nll"], (0.5 * (np.log(2 * np.pi * variance) + error ** 2 / variance)).mean(), places=3)
+        for _, row in summary.iterrows():
+            group = predictions[predictions["context_percentage"] == row["context_percentage"]]
+            error = group["prediction_mean"] - group["true_yield"]
+            self.assertAlmostEqual(row["rmse"], np.sqrt((error ** 2).mean()))
         self.assertEqual(set(predictions["task_id"]), {GLOBAL_TASK_ID})
         self.assertEqual(set(metrics["context_percentage"]), {0.0, 50.0})
         self.assertEqual(len(metrics), 4)
@@ -266,6 +288,59 @@ class GlobalTaskTests(unittest.TestCase):
             self.assertEqual(len(observed), 3)
             self.assertTrue(set(observed["row_id"]).issubset(test_rows))
         self.assertTrue((output / "predicted_vs_true.png").exists())
+
+        fixed_output = self.root / "fixed_targets"
+        with patch("sys.argv", [
+            "evaluate.py", "--config", str(config_file), "--checkpoint", str(checkpoint),
+            "--output-dir", str(fixed_output), "--fixed-targets", "--cpu",
+        ]), contextlib.redirect_stdout(io.StringIO()):
+            evaluate.main()
+        fixed = pd.read_csv(fixed_output / "predictions.csv")
+        observed = pd.read_csv(fixed_output / "contexts.csv")
+        self.assertTrue(json.loads((fixed_output / "evaluation_metadata.json").read_text())["fixed_targets"])
+        for repeat, frame in fixed.groupby("context_repeat"):
+            row_sets = [set(group.row_id) for _, group in frame.groupby("context_percentage")]
+            self.assertEqual(row_sets[0], row_sets[1])
+            self.assertEqual(len(row_sets[0]), 3)
+            self.assertTrue(row_sets[0].isdisjoint(observed.loc[observed.context_repeat == repeat, "row_id"]))
+
+    def test_mean_then_residual_training_cli_and_checkpoint_freezing(self):
+        self.build_data()
+        self.config["training"].update(max_epochs=5, patience=2, validation_samples=2)
+        config_file = self.root / "config.yaml"
+        config_file.write_text(yaml.safe_dump(self.config))
+        mean_dir = self.root / "mean"
+        residual_dir = self.root / "residual"
+        for stage, directory in (("mean", mean_dir), ("residual", residual_dir)):
+            if stage == "residual":
+                self.config["diffusion"]["prediction_type"] = "v"
+                self.config["diffusion"]["residual_scale"] = 0.25
+                config_file.write_text(yaml.safe_dump(self.config))
+            argv = [
+                "train.py", "--config", str(config_file), "--stage", stage,
+                "--checkpoint-dir", str(directory), "--max-epochs", "1", "--cpu", "--no-wandb",
+            ]
+            if stage == "residual":
+                argv.extend(["--init-checkpoint", str(mean_dir / "best.ckpt")])
+            with patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()):
+                train.main()
+        mean = NeuralDiffusionProcess.load_from_checkpoint(str(mean_dir / "best.ckpt"))
+        residual = NeuralDiffusionProcess.load_from_checkpoint(str(residual_dir / "best.ckpt"))
+        self.assertEqual(residual.training_stage, "residual")
+        self.assertEqual(residual.diffusion.prediction_type, "v")
+        self.assertEqual(residual.residual_scale, 0.25)
+        self.assertTrue((residual_dir / "last.ckpt").exists())
+        for name in ("condition_encoder", "context_encoder", "mean_predictor"):
+            for key, value in getattr(mean, name).state_dict().items():
+                torch.testing.assert_close(getattr(residual, name).state_dict()[key], value, atol=0, rtol=0)
+        self.assertTrue(any(
+            not torch.equal(value, residual.denoiser.state_dict()[key])
+            for key, value in mean.denoiser.state_dict().items()
+        ))
+        saved_config = yaml.safe_load((residual_dir / "config.yaml").read_text())
+        self.assertEqual(saved_config["training"]["stage"], "residual")
+        self.assertEqual(saved_config["training"]["max_epochs"], 1)
+        self.assertFalse(saved_config["logging"]["wandb"]["enabled"])
 
 
 if __name__ == "__main__":

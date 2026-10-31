@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+import contextlib
+import copy
+from concurrent.futures import ThreadPoolExecutor
+import io
+import json
+from pathlib import Path
+import random
+import sys
+import tempfile
+import time
+from types import ModuleType
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+import torch
+import yaml
+
+import evaluate
+import train
+from src.data import ReactionTaskDataModule, SPLIT_NAMES, resolve_dataset_config
+from src.rxnfp_features import precompute_rxnfp
+
+
+class PreprocessingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        pd.DataFrame({
+            "source_row": range(30), "electrophile": [f"s{i // 5}" for i in range(30)],
+            "nucleophile": ["partner"] * 30,
+            "reaction": ["C" * (i // 5 + 1) + ">>N" for i in range(30)],
+            "task_core": ["C" * (i // 5 + 1) + ">>N" for i in range(30)],
+            "ligand": [f"ligand_{i % 3}" for i in range(30)],
+            "temperature": np.arange(30) + 20, "yield": (np.arange(30) + 1) / 31,
+        }).to_csv(self.root / "raw.csv", index=False)
+        self.config = {
+            "seed": 42,
+            "data": {"dataset": "buchwald_hartwig_ahneman", "processor": "synthetic",
+                     "split_method": "random", "split_ratios": [0.6, 0.2, 0.2], "min_task_size": 1,
+                     "categorical_conditions": ["ligand"], "continuous_conditions": ["temperature"],
+                     "context_percentages": [25], "min_context": 0, "task_batch_size": 1},
+            "paths": {"raw_data": str(self.root / "raw.csv"), "data_root": str(self.root / "data"),
+                      "output_root": str(self.root / "outputs"),
+                      "checkpoint_root": str(self.root / "checkpoints")},
+            "rxnfp": {"embedding_dim": 4, "model_name": "bert_ft", "force_cpu": True},
+            "model": {"hidden_dim": 8, "num_heads": 2, "context_layers": 1, "target_layers": 1,
+                      "mean_layers": 1, "time_embedding_dim": 4, "condition_embedding_dims": {"ligand": 2}},
+            "diffusion": {"steps": 4, "schedule": "cosine", "beta_start": 0.0001, "beta_end": 0.02},
+            "training": {"stage": "mean", "lr": 0.001, "max_epochs": 1, "patience": 1},
+            "evaluation": {"device": "cpu", "context_percentages": [0, 50], "repeats": 1,
+                           "num_samples": 2, "sampling_steps": 2},
+        }
+
+    @staticmethod
+    def vectors(reactions, settings):
+        return torch.tensor([[len(reaction), 0.1, 0.2, 0.3] for reaction in reactions], dtype=torch.float32)
+
+    def setup_data(self, config=None, **kwargs):
+        data = ReactionTaskDataModule(config or self.config, **kwargs)
+        data.setup()
+        return data
+
+    def test_cold_start_then_warm_cache_keeps_artifacts_unchanged(self):
+        with patch("src.rxnfp_features._generate_embeddings", side_effect=self.vectors) as generate:
+            data = self.setup_data()
+            paths = [Path(path) for name in ("embedding_caches", "split_csvs") for path in data.config["paths"][name].values()]
+            timestamps = [path.stat().st_mtime_ns for path in paths]
+            self.setup_data()
+        self.assertEqual(generate.call_count, 1)
+        self.assertEqual(timestamps, [path.stat().st_mtime_ns for path in paths])
+        for path in paths:
+            self.assertIn("random_", path.name)
+            self.assertEqual(path.parent, self.root / "data/buchwald_hartwig_ahneman/random")
+        self.assertEqual(sum(len(pd.read_csv(path)) for path in paths if path.suffix == ".csv"), 30)
+
+    def test_methods_coexist_and_reuse_structural_vectors(self):
+        with patch("src.rxnfp_features._generate_embeddings", side_effect=self.vectors) as generate:
+            random_data = self.setup_data()
+            old_path = Path(random_data.config["paths"]["embedding_caches"]["train"])
+            before = old_path.read_bytes()
+            changed = copy.deepcopy(self.config)
+            changed["data"]["split_method"] = "substrate"
+            substrate_data = self.setup_data(changed)
+            self.setup_data()
+        self.assertEqual(generate.call_count, 1)
+        self.assertEqual(before, old_path.read_bytes())
+        self.assertNotEqual(random_data.config["paths"]["embedding_caches"], substrate_data.config["paths"]["embedding_caches"])
+        self.assertEqual(len(random_data.tasks["train"]), 1)
+        self.assertGreater(len(substrate_data.tasks["train"]), 1)
+
+    def test_ratio_seed_and_condition_changes_refresh_without_rxnfp(self):
+        with patch("src.rxnfp_features._generate_embeddings", side_effect=self.vectors) as generate:
+            original = self.setup_data()
+            changed = copy.deepcopy(self.config)
+            changed["data"]["split_ratios"] = [0.5, 0.25, 0.25]
+            changed["seed"] = 17
+            refreshed = self.setup_data(changed)
+            frame = pd.read_csv(self.root / "raw.csv")
+            frame.loc[0, "temperature"] = 999
+            frame.to_csv(self.root / "raw.csv", index=False)
+            final = self.setup_data(changed)
+        self.assertEqual(generate.call_count, 1)
+        self.assertEqual(original.config["paths"]["embedding_caches"], refreshed.config["paths"]["embedding_caches"])
+        raw_exports = pd.concat([pd.read_csv(path) for path in final.config["paths"]["split_csvs"].values()])
+        self.assertEqual(raw_exports.loc[raw_exports.source_row == 0, "temperature"].item(), 999)
+        payload = torch.load(final.config["paths"]["embedding_caches"]["train"], weights_only=False)
+        self.assertEqual(payload["seed"], 17)
+        self.assertEqual(payload["requested_ratios"], [0.5, 0.25, 0.25])
+
+    def test_legacy_cache_migration_and_missing_csv_need_no_transformer(self):
+        legacy = copy.deepcopy(self.config)
+        directory = self.root / "data/buchwald_hartwig_ahneman"
+        legacy["paths"]["embedding_caches"] = {name: str(directory / f"rxnfp_embeddings_{name}.pt") for name in SPLIT_NAMES}
+        with patch("src.rxnfp_features._generate_embeddings", side_effect=self.vectors) as generate:
+            self.setup_data(legacy)
+            new = self.setup_data()
+            csv = Path(new.config["paths"]["split_csvs"]["val"])
+            csv.unlink()
+            self.setup_data()
+        self.assertEqual(generate.call_count, 1)
+        self.assertTrue(csv.exists())
+        self.assertTrue(all(Path(path).exists() for path in legacy["paths"]["embedding_caches"].values()))
+
+    def test_new_core_regenerates_only_one_vector_and_force_rebuilds_all(self):
+        with patch("src.rxnfp_features._generate_embeddings", side_effect=self.vectors) as generate:
+            self.setup_data()
+            frame = pd.read_csv(self.root / "raw.csv")
+            frame.loc[frame.electrophile == "s0", "task_core"] = "CCO>>N"
+            frame.to_csv(self.root / "raw.csv", index=False)
+            self.setup_data()
+            self.assertEqual(len(generate.call_args.args[0]), 1)
+            self.assertEqual(generate.call_count, 2)
+            self.setup_data(rebuild_cache=True)
+            self.assertEqual(len(generate.call_args.args[0]), 6)
+
+    def test_changed_feature_model_invalidates_vectors(self):
+        with patch("src.rxnfp_features._generate_embeddings", side_effect=self.vectors) as generate:
+            self.setup_data()
+            changed = copy.deepcopy(self.config)
+            changed["rxnfp"]["model_name"] = "bert_pretrained"
+            self.setup_data(changed)
+        self.assertEqual(generate.call_count, 2)
+        self.assertEqual(len(generate.call_args.args[0]), 6)
+
+    def test_concurrent_preparation_generates_once(self):
+        def slow(reactions, settings):
+            time.sleep(0.05)
+            return self.vectors(reactions, settings)
+        with patch("src.rxnfp_features._generate_embeddings", side_effect=slow) as generate:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(lambda _: self.setup_data(), range(2)))
+        self.assertEqual(generate.call_count, 1)
+        self.assertEqual(results[0].split, results[1].split)
+
+    def test_fingerprint_inference_preserves_training_rng(self):
+        module = ModuleType("rxnfp.transformer_fingerprints")
+
+        def factory(**kwargs):
+            random.random(), np.random.random(), torch.rand(1)
+            return torch.nn.Linear(1, 1), None
+
+        class Generator:
+            def __init__(inner, model, tokenizer, **kwargs):
+                inner.model = model
+
+            def convert_batch(inner, reactions):
+                self.assertFalse(inner.model.training)
+                self.assertFalse(torch.is_grad_enabled())
+                random.random(), np.random.random(), torch.rand(1)
+                return self.vectors(reactions, {}).numpy()
+
+        module.get_default_model_and_tokenizer = factory
+        module.RXNBERTFingerprintGenerator = Generator
+        before = (random.getstate(), np.random.get_state(), torch.random.get_rng_state().clone())
+        with patch.dict(sys.modules, {"rxnfp": ModuleType("rxnfp"), "rxnfp.transformer_fingerprints": module}):
+            precompute_rxnfp(self.config)
+        self.assertEqual(random.getstate(), before[0])
+        np.testing.assert_equal(np.random.get_state(), before[1])
+        torch.testing.assert_close(torch.random.get_rng_state(), before[2], atol=0, rtol=0)
+
+    def test_training_and_evaluation_defaults_and_checkpoint_versions(self):
+        path = self.root / "config.yaml"
+        checkpoints = []
+        with patch("src.rxnfp_features._generate_embeddings", side_effect=self.vectors) as generate:
+            for ratios in ([0.6, 0.2, 0.2], [0.5, 0.25, 0.25]):
+                self.config["data"]["split_ratios"] = ratios
+                path.write_text(yaml.safe_dump(self.config))
+                with patch("sys.argv", ["train.py", "--config", str(path), "--stage", "mean", "--cpu", "--no-wandb"]), contextlib.redirect_stdout(io.StringIO()):
+                    train.main()
+                resolved = resolve_dataset_config(self.config)
+                selected = yaml.safe_load((Path(resolved["paths"]["checkpoint_dir"]) / "config.yaml").read_text())
+                checkpoint = Path(selected["evaluation"]["checkpoint"])
+                self.assertEqual(checkpoint.parent, self.root / "checkpoints/buchwald_hartwig_ahneman/random/mean")
+                checkpoints.append(checkpoint)
+                self.assertEqual(yaml.safe_load(checkpoint.with_suffix(".yaml").read_text())["data"]["split_ratios"], ratios)
+            self.assertEqual(generate.call_count, 1)
+        self.assertNotEqual(checkpoints[0], checkpoints[1])
+        self.assertEqual(yaml.safe_load(checkpoints[0].with_suffix(".yaml").read_text())["data"]["split_ratios"], [0.6, 0.2, 0.2])
+        with patch("sys.argv", ["evaluate.py", "--config", str(checkpoints[1].with_suffix(".yaml")), "--cpu"]), contextlib.redirect_stdout(io.StringIO()):
+            evaluate.main()
+        output = self.root / "outputs/buchwald_hartwig_ahneman/random/evaluation/mean"
+        self.assertTrue((output / "metrics_summary.csv").exists())
+        metadata = json.loads((output / "evaluation_metadata.json").read_text())
+        self.assertEqual(metadata["checkpoint"], str(checkpoints[1]))
+
+
+if __name__ == "__main__":
+    unittest.main()

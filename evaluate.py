@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import matplotlib
@@ -19,7 +21,7 @@ CUDA_VISIBLE_DEVICES = configure_cuda_from_cli("evaluation")
 import torch
 import torch.nn.functional as F
 
-from src.data import ReactionTaskDataModule, resolve_dataset_config
+from src.data import ReactionTaskDataModule, context_percentages as resolve_context_percentages, resolve_dataset_config
 from src.metrics import regression_metrics
 from src.model import NeuralDiffusionProcess
 from src.utils import load_config, resolve_device, seed_everything
@@ -82,17 +84,15 @@ def _sample_in_chunks(
     return torch.cat(chunks, dim=0)
 
 
-def _finetune_predict(
+@contextmanager
+def _finetuned_model(
     model: NeuralDiffusionProcess,
     task: Dict[str, Any],
     context_indices: torch.Tensor,
-    target_indices: torch.Tensor,
     n_steps: int = 100,
     lr: float = 1e-3,
-) -> np.ndarray:
-    """Few-shot fine-tune mean_predictor.output on context points, then predict target.
-    Saves and restores output-layer params so the model is unchanged after the call.
-    """
+):
+    """Optional adaptation; generate the entire R-DNP distribution before restoring."""
     output_layer = model.mean_predictor.output
     orig_state = {k: v.detach().clone() for k, v in output_layer.state_dict().items()}
     parameters = list(model.mean_predictor.parameters())
@@ -117,6 +117,8 @@ def _finetune_predict(
 
     def frozen_features(x_values: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
+            if model.mean_predictor.mode == "context_residual":
+                return model.mean_predictor.prior_features(x_values.unsqueeze(0))
             features = model.mean_predictor.target_mlp(x_values.unsqueeze(0))
             features = model.mean_predictor.self_attention(features)
             if context is not None and context.size(1) > 0:
@@ -129,32 +131,22 @@ def _finetune_predict(
     try:
         # K=0 has no supervision, so evaluating the pretrained output layer is
         # the only defined behavior. Optimizing an empty MSE produces NaN.
-        if context_indices.numel() > 0 and n_steps > 0:
-            optimizer = torch.optim.Adam(output_layer.parameters(), lr=lr)
-            context_features = frozen_features(x[context_indices])
-            context_y = model._to_diffusion_y(y[context_indices]).unsqueeze(0)
-            for _ in range(n_steps):
-                optimizer.zero_grad()
-                prediction = output_layer(context_features)
-                loss = F.mse_loss(prediction, context_y)
-                loss.backward()
-                optimizer.step()
-
-        with torch.no_grad():
-            target_features = frozen_features(x[target_indices])
-            prediction = output_layer(target_features)
-            result = model._from_diffusion_y(prediction).reshape(-1).cpu().numpy()
+        with torch.enable_grad():
+            if context_indices.numel() > 0 and n_steps > 0:
+                optimizer = torch.optim.Adam(output_layer.parameters(), lr=lr)
+                context_features = frozen_features(x[context_indices])
+                context_y = model._to_diffusion_y(y[context_indices]).unsqueeze(0)
+                for _ in range(n_steps):
+                    optimizer.zero_grad()
+                    prediction = output_layer(context_features)
+                    loss = F.mse_loss(prediction, context_y)
+                    loss.backward()
+                    optimizer.step()
+        yield model
     finally:
         output_layer.load_state_dict(orig_state)
         for parameter, requires_grad in zip(parameters, original_requires_grad):
             parameter.requires_grad = requires_grad
-
-    if result.size != target_indices.numel():
-        raise ValueError(
-            "Fine-tune prediction size mismatch: "
-            f"expected {target_indices.numel()}, got {result.size}"
-        )
-    return np.clip(result, 0.0, 1.0)
 
 
 def _feasibility_metrics(
@@ -228,6 +220,12 @@ def _aggregate_metrics(
                 "mean_predictive_std": float(group["prediction_std"].mean()),
                 "target_points": int(len(group)),
                 "interval_level": level,
+                **({
+                    "base_mae": float(np.abs(group["base_prediction_mean"] - group["true_yield"]).mean()),
+                    "base_rmse": float(np.sqrt(np.mean((group["base_prediction_mean"] - group["true_yield"]) ** 2))),
+                    "base_r2": _safe_r2(group["true_yield"], group["base_prediction_mean"]),
+                    "sample_boundary_fraction": float(group["sample_boundary_fraction"].mean()),
+                } if "base_prediction_mean" in group else {}),
                 "feasibility_yield_threshold": feasibility_yield_threshold,
                 **feasibility,
             }
@@ -414,7 +412,7 @@ def _make_plots(
             mae = float(np.abs(error).mean())
             rmse = float(np.sqrt(np.mean(error**2)))
             r2 = _safe_r2(truth, predicted)
-            repeats = int(group["n_repeats"].max())
+            repeats = int(group["context_repeat"].nunique())
             context_size = int(group["context_size"].iloc[0])
 
             ax.scatter(truth, predicted, s=9, alpha=0.30, color=color, edgecolors="none")
@@ -557,6 +555,8 @@ def _make_plots(
 
     selected_task = sorted(predictions["task_id"].unique())[0]
     selected = predictions[predictions["task_id"] == selected_task]
+    # Show one conditional distribution per condition in the example landscape.
+    selected = selected[selected["context_repeat"] == selected["context_repeat"].min()]
     fig, axes = plt.subplots(
         len(percentages), 1, figsize=(10, 2.5 * len(percentages)), sharex=False, squeeze=False
     )
@@ -582,57 +582,64 @@ def _make_plots(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate set-conditioned NDP models with optional few-shot fine-tuning")
+    parser = argparse.ArgumentParser(description="Evaluate complete R-DNP samples without fine-tuning by default")
     parser.add_argument("--config", default="configs/demo.yaml")
     parser.add_argument("--checkpoint", default=None)
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--num-samples", type=int, default=None)
     parser.add_argument("--sampling-steps", type=int, default=None)
-    parser.add_argument("--cpu", action="store_true", help="Force CPU execution", default=True)
+    parser.add_argument("--cpu", action="store_true", help="Force CPU execution")
+    parser.add_argument("--gpu", default=None, help="Physical GPU id(s), e.g. 0 or 0,1")
     parser.add_argument("--finetune", action="store_true", help="Enable few-shot fine-tuning of mean_predictor on context points")
     parser.add_argument("--finetune-steps", type=int, default=100, help="Few-shot fine-tuning steps")
     parser.add_argument("--finetune-lr", type=float, default=1e-3, help="Few-shot fine-tuning learning rate")
+    parser.add_argument("--fixed-targets", action="store_true",
+                        help="Score identical held-out targets and use one full query grid at all context levels")
     args = parser.parse_args()
 
     config = resolve_dataset_config(load_config(args.config))
     evaluation = config["evaluation"]
     checkpoint = Path(args.checkpoint or evaluation["checkpoint"])
     if not checkpoint.exists():
-        raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
+        raise FileNotFoundError(
+            f"Checkpoint not found: {checkpoint}. This config's training output is "
+            f"{config['paths']['checkpoint_dir']}; configured checkpoint: {evaluation['checkpoint']}"
+        )
     seed_everything(int(config["seed"]))
-    device = resolve_device(evaluation.get("device", "auto"))
+    device = resolve_device("cpu" if args.cpu else evaluation.get("device", "auto"))
 
     data = ReactionTaskDataModule(config)
     data.setup("test")
     model = NeuralDiffusionProcess.load_from_checkpoint(str(checkpoint), map_location=device)
     model.to(device).eval()
+    print(f"[evaluation] checkpoint={checkpoint.resolve()}, stage={model.training_stage}, "
+          f"prediction_type={model.diffusion.prediction_type}, residual_scale={model.residual_scale}")
 
-    num_samples = args.num_samples or int(evaluation["num_samples"])
-    sampling_steps = args.sampling_steps or int(evaluation["sampling_steps"])
+    num_samples = args.num_samples if args.num_samples is not None else int(evaluation["num_samples"])
+    sampling_steps = args.sampling_steps if args.sampling_steps is not None else int(evaluation["sampling_steps"])
     sample_batch_size = int(evaluation.get("sample_batch_size", num_samples))
     repeats = int(evaluation.get("repeats", 1))
     interval_level = float(evaluation.get("interval_level", 0.95))
     variance_floor = float(evaluation.get("variance_floor", 1e-4))
+    if min(num_samples, sample_batch_size, sampling_steps, repeats) < 1:
+        raise ValueError("Sample counts, sampling steps and repeats must be positive")
+    if not 0.0 < interval_level < 1.0 or variance_floor <= 0.0:
+        raise ValueError("interval_level must be in (0, 1) and variance_floor must be positive")
     feasibility_yield_threshold = float(evaluation.get("feasibility_yield_threshold", 0.20))
     if not 0.0 <= feasibility_yield_threshold <= 1.0:
         raise ValueError("evaluation.feasibility_yield_threshold must be in [0, 1]")
     eta = float(config["diffusion"].get("ddim_eta", 1.0))
+    fixed_targets = bool(args.fixed_targets or evaluation.get("fixed_targets", False))
     alpha = (1.0 - interval_level) / 2.0
     output = Path(args.output_dir or config["paths"]["output_dir"])
+    default_output = Path(config["paths"]["experiment_dir"]) / "evaluation" / config.get("training", {}).get("stage", "joint")
+    if args.output_dir is None and output == default_output:
+        output = default_output.parent / model.training_stage
+    config["paths"]["output_dir"] = str(output.resolve())
 
     use_context = bool(config["data"].get("use_context", True))
-    if use_context:
-        context_percentages = [
-            float(value) for value in evaluation["context_percentages"]
-        ]
-        if not context_percentages or any(
-            value < 0.0 or value >= 100.0 for value in context_percentages
-        ):
-            raise ValueError(
-                "evaluation.context_percentages must contain values in [0, 100)"
-            )
-    else:
-        context_percentages = [0.0]
+    context_percentages = resolve_context_percentages(config, "evaluation")
+    if not use_context:
         if args.finetune:
             raise ValueError(
                 "--finetune requires context observations, but context is disabled "
@@ -649,6 +656,8 @@ def main() -> None:
 
     if args.finetune:
         print(f"[finetune] enabled: steps={args.finetune_steps}, lr={args.finetune_lr}")
+    else:
+        print("[evaluation] R-DNP: context-conditioned residual generation, no gradient updates")
 
     prediction_rows: List[Dict[str, Any]] = []
     metric_rows: List[Dict[str, Any]] = []
@@ -660,38 +669,47 @@ def main() -> None:
             for repeat in range(repeats):
                 rng = np.random.default_rng(_stable_seed(int(config["seed"]), task["task_id"], repeat))
                 permutation = rng.permutation(count)
+                max_context_size = min(round(count * max(context_percentages) / 100), count - 1)
+                fixed_target_np = permutation[max_context_size:]
                 for context_percentage in context_percentages:
                     context_size = min(int(round(count * context_percentage / 100.0)), count - 1)
                     context_np = permutation[:context_size]
-                    target_np = permutation[context_size:]
+                    target_np = fixed_target_np if fixed_targets else permutation[context_size:]
                     context_indices = torch.as_tensor(context_np, dtype=torch.long, device=device)
                     target_indices = torch.as_tensor(target_np, dtype=torch.long, device=device)
-                    samples_tensor = _sample_in_chunks(
-                        model,
-                        task,
-                        context_indices,
-                        target_indices,
-                        num_samples,
-                        sample_batch_size,
-                        sampling_steps,
-                        eta,
+                    query_indices = torch.arange(count, device=device) if fixed_targets else target_indices
+                    adaptation = (
+                        _finetuned_model(
+                            model, task, context_indices,
+                            n_steps=args.finetune_steps, lr=args.finetune_lr,
+                        ) if args.finetune else nullcontext(model)
                     )
-                    samples = samples_tensor.numpy()
+                    with adaptation:
+                        # Common random numbers when comparing context sizes.
+                        random_scope = (torch.random.fork_rng(devices=[device.index or 0] if device.type == "cuda" else [])
+                                        if fixed_targets else nullcontext())
+                        with random_scope:
+                            if fixed_targets:
+                                torch.manual_seed(_stable_seed(int(config["seed"]) + 123456, task["task_id"], repeat))
+                            base_mean = model.predict_task_mean(task, context_indices, query_indices).cpu().numpy()
+                            samples_tensor = _sample_in_chunks(
+                                model, task, context_indices, query_indices,
+                                num_samples, sample_batch_size, sampling_steps, eta,
+                            )
+                        if fixed_targets:
+                            base_mean = base_mean[target_np]
+                            samples_tensor = samples_tensor[:, target_np]
+                    samples = samples_tensor.numpy().astype(np.float64)
                     truth = task["y"][target_indices, 0].cpu().numpy().reshape(-1)
                     mean = samples.mean(axis=0).reshape(-1)
-                    if args.finetune:
-                        with torch.enable_grad():
-                            mean = _finetune_predict(
-                                model, task, context_indices, target_indices,
-                                n_steps=args.finetune_steps, lr=args.finetune_lr,
-                            )
                     std = samples.std(axis=0)
                     lower = np.quantile(samples, alpha, axis=0)
                     upper = np.quantile(samples, 1.0 - alpha, axis=0)
                     point_metrics = regression_metrics(truth, samples, interval_level, variance_floor)
-                    point_metrics["mae"] = float(np.abs(mean - truth).mean())
-                    point_metrics["rmse"] = float(np.sqrt(np.mean((mean - truth) ** 2)))
-                    point_metrics["r2"] = _safe_r2(truth, mean)
+                    base_metrics = regression_metrics(truth, base_mean[None], interval_level, variance_floor)
+                    boundary_fraction = ((samples == 0.0) | (samples == 1.0)).mean(axis=0)
+                    point_metrics.update({f"base_{key}": base_metrics[key] for key in ("mae", "rmse", "r2")})
+                    point_metrics["sample_boundary_fraction"] = float(boundary_fraction.mean())
                     point_metrics["feasibility_yield_threshold"] = feasibility_yield_threshold
                     point_metrics.update(_feasibility_metrics(truth, mean, feasibility_yield_threshold))
                     metric_rows.append(
@@ -717,6 +735,8 @@ def main() -> None:
                                 "condition": task["condition_labels"][task_index],
                                 "true_yield": float(truth[local]),
                                 "prediction_mean": float(mean[local]),
+                                "base_prediction_mean": float(base_mean[local]),
+                                "sample_boundary_fraction": float(boundary_fraction[local]),
                                 "prediction_std": float(std[local]),
                                 "lower": float(lower[local]),
                                 "upper": float(upper[local]),
@@ -749,24 +769,26 @@ def main() -> None:
                 )
 
     output.mkdir(parents=True, exist_ok=True)
+    metadata = {
+        "checkpoint": str(checkpoint.resolve()),
+        "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        "training_stage": model.training_stage,
+        "mean_mode": model.mean_predictor.mode,
+        "prediction_type": model.diffusion.prediction_type,
+        "residual_scale": model.residual_scale,
+        "config": str(Path(args.config).resolve()),
+        "resolved_config": config,
+        "finetune": args.finetune,
+        "fixed_targets": fixed_targets,
+        "num_samples": num_samples,
+        "sampling_steps": sampling_steps,
+        "eta": eta,
+        "repeats": repeats,
+    }
+    (output / "evaluation_metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     predictions = pd.DataFrame(prediction_rows)
-    # Average predictions across context repeats for each unique target point,
-    # so the scatter plot and summary metrics use one (mean) prediction per condition.
-    predictions = (
-        predictions.groupby(
-            ["task_id", "task_label", "context_percentage", "context_size", "row_id", "condition"],
-            as_index=False,
-        )
-        .agg({
-            "true_yield": "first",
-            "prediction_mean": "mean",
-            "prediction_std": "mean",
-            "lower": "mean",
-            "upper": "mean",
-            "context_repeat": "nunique",
-        })
-        .rename(columns={"context_repeat": "n_repeats"})
-    )
+    # Each repeat conditions on a different context set. Keep its distribution
+    # intact: averaging standard deviations/quantiles does not define a mixture.
     per_task = pd.DataFrame(metric_rows)
     contexts = pd.DataFrame(
         context_rows,

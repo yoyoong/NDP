@@ -276,16 +276,15 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         )
     if spec.get("processed_data") is not None:
         paths.setdefault("processed_data", str(spec["processed_data"]))
-    axis_suffix = (
-        Path(split_method)
-        if spec.get("always_method_subdir") or split_method != default_task_axis
-        else Path()
-    )
-    artifact_dir = PROJECT_DIR / "data" / dataset / axis_suffix
+    artifact_dir = Path(paths.get("data_root", PROJECT_DIR / "data")) / dataset / split_method
+    experiment_dir = Path(paths.get("output_root", PROJECT_DIR / "outputs")) / dataset / split_method
+    stage = str(resolved.get("training", {}).get("stage", "joint"))
+    checkpoint_dir = Path(paths.get("checkpoint_root", PROJECT_DIR / "checkpoints")) / dataset / split_method / stage
+    paths.setdefault("experiment_dir", str(experiment_dir))
     legacy_embedding_cache = paths.pop("embedding_cache", None)
     paths.pop("split_file", None)
     if "embedding_caches" not in paths:
-        base = Path(legacy_embedding_cache) if legacy_embedding_cache else artifact_dir / "rxnfp_embeddings.pt"
+        base = Path(legacy_embedding_cache) if legacy_embedding_cache else artifact_dir / f"rxnfp_{split_method}.pt"
         paths["embedding_caches"] = {
             name: str(base.with_name(f"{base.stem}_{name}{base.suffix}"))
             for name in SPLIT_NAMES
@@ -296,20 +295,31 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
             raise KeyError(f"paths.embedding_caches is missing entries: {missing}")
     if "split_csvs" not in paths:
         paths["split_csvs"] = {
-            name: str(Path(paths["embedding_caches"][name]).with_name(f"{name}.csv"))
+            name: str(Path(paths["embedding_caches"][name]).with_name(f"{split_method}_{name}.csv"))
             for name in SPLIT_NAMES
         }
     else:
         missing = [name for name in SPLIT_NAMES if name not in paths["split_csvs"]]
         if missing:
             raise KeyError(f"paths.split_csvs is missing entries: {missing}")
-    paths.setdefault("output_dir", str(PROJECT_DIR / "outputs" / dataset / axis_suffix))
-    paths.setdefault("checkpoint_dir", str(PROJECT_DIR / "checkpoints" / dataset / axis_suffix))
+    paths.setdefault("output_dir", str(experiment_dir / "evaluation" / stage))
+    paths.setdefault("checkpoint_dir", str(checkpoint_dir))
     resolved.setdefault("evaluation", {}).setdefault(
         "checkpoint", str(Path(paths["checkpoint_dir"]) / "best.ckpt")
     )
 
     return resolved
+
+
+def context_percentages(config: Mapping[str, Any], section: str = "data") -> List[float]:
+    """One validation rule for training and evaluation context selection."""
+    if not config["data"].get("use_context", True):
+        return [0.0]
+    values = config.get(section, {}).get("context_percentages", config["data"].get("context_percentages", []))
+    percentages = [float(value) for value in values]
+    if not percentages or any(not 0.0 <= value < 100.0 for value in percentages):
+        raise ValueError(f"{section}.context_percentages must contain values in [0, 100)")
+    return percentages
 
 
 def _normalise_name(value: str) -> str:
@@ -971,16 +981,10 @@ def extract_raw_split_frames(
 
 
 def frame_fingerprint(frame: pd.DataFrame) -> str:
-    """Fingerprint row identity/content so stale split caches fail loudly."""
-    columns = [
-        name
-        for name in ["source_row", "task_id", "reaction", "task_core", "yield"]
-        if name in frame
-    ]
-    digest = hashlib.sha256()
-    for row in frame[columns].itertuples(index=False, name=None):
-        digest.update(json.dumps(row, ensure_ascii=False, default=str).encode("utf-8"))
-        digest.update(b"\n")
+    """Include conditions as well as labels so exported split rows stay current."""
+    columns = sorted(frame.columns)
+    digest = hashlib.sha256(json.dumps(columns).encode("utf-8"))
+    digest.update(pd.util.hash_pandas_object(frame[columns], index=False).to_numpy().tobytes())
     return digest.hexdigest()
 
 
@@ -1005,10 +1009,13 @@ def load_split_embedding_caches(
     frame: pd.DataFrame,
     cores: Mapping[str, str],
     expected_dim: int,
+    *,
+    assignment: Optional[SplitAssignment] = None,
+    metadata: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, Dict[str, torch.Tensor]], Dict[str, List[int]]]:
     """Load split membership and RXNFP vectors from the three cache files."""
-    expected_assignment = create_data_split(frame, config)
-    expected_metadata = split_cache_metadata(config, frame, expected_assignment)
+    expected_assignment = assignment if assignment is not None else create_data_split(frame, config)
+    expected_metadata = metadata if metadata is not None else split_cache_metadata(config, frame, expected_assignment)
     embeddings_by_split: Dict[str, Dict[str, torch.Tensor]] = {}
     row_indices: Dict[str, List[int]] = {}
 
@@ -1016,8 +1023,7 @@ def load_split_embedding_caches(
         path = Path(config["paths"]["embedding_caches"][name])
         if not path.exists():
             raise FileNotFoundError(
-                f"RXNFP {name} cache not found: {path}. Run "
-                "`python -m src.rxnfp_features --config ...` first."
+                f"RXNFP {name} cache not found: {path}. Training prepares caches automatically."
             )
         payload = torch.load(path, map_location="cpu", weights_only=False)
         if not isinstance(payload, dict) or payload.get("version") != 2:
@@ -1034,8 +1040,7 @@ def load_split_embedding_caches(
             stale.append("embedding_dim")
         if stale:
             raise ValueError(
-                f"Stale RXNFP {name} cache {path}; changed fields: {sorted(set(stale))}. "
-                "Regenerate the split embeddings."
+                f"Stale RXNFP {name} cache {path}; changed fields: {sorted(set(stale))}"
             )
 
         indices = payload.get("row_indices")
@@ -1046,8 +1051,7 @@ def load_split_embedding_caches(
         expected_indices = expected_assignment.row_indices[name]
         if indices != expected_indices:
             raise ValueError(
-                f"Stale RXNFP {name} cache {path}; split membership changed. "
-                "Regenerate the split embeddings."
+                f"Stale RXNFP {name} cache {path}; split membership changed"
             )
         expected_tasks = expected_assignment.task_ids[name]
         if payload.get("task_ids") != expected_tasks:
@@ -1072,7 +1076,7 @@ def load_split_embedding_caches(
         bad = {
             task_id: tuple(value.shape)
             for task_id, value in embeddings.items()
-            if value.shape != (expected_dim,)
+            if value.shape != (expected_dim,) or not torch.isfinite(value).all()
         }
         if bad:
             raise ValueError(f"Expected {expected_dim}-d RXNFP vectors in {path}, found: {bad}")
@@ -1115,9 +1119,10 @@ def collate_tasks(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 class ReactionTaskDataModule(pl.LightningDataModule):
-    def __init__(self, config: Mapping[str, Any]):
+    def __init__(self, config: Mapping[str, Any], rebuild_cache: bool = False):
         super().__init__()
         self.config = resolve_dataset_config(config)
+        self.rebuild_cache = rebuild_cache
         self.frame: Optional[pd.DataFrame] = None
         self.resolved_columns: Dict[str, str] = {}
         self.continuous_columns: List[str] = []
@@ -1154,11 +1159,11 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             return
         frame, resolved, continuous = load_reaction_frame(self.config)
         cores = infer_reaction_cores(frame)
-        embeddings, row_indices = load_split_embedding_caches(
-            self.config,
-            frame,
-            cores,
-            int(self.config["rxnfp"]["embedding_dim"]),
+        # Lazy import: a warm cache never imports RXNFP or loads its Transformer.
+        from .rxnfp_features import prepare_split_data
+        embeddings, row_indices = prepare_split_data(
+            self.config, frame=frame, resolved=resolved, cores=cores,
+            overwrite=self.rebuild_cache,
         )
         split_frames = {
             name: frame.iloc[indices].copy()
@@ -1361,7 +1366,7 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
     assignment = create_data_split(frame, config)
     if require_embeddings:
         load_split_embedding_caches(
-            config, frame, cores, int(config["rxnfp"]["embedding_dim"])
+            config, frame, cores, int(config["rxnfp"]["embedding_dim"]), assignment=assignment,
         )
     global_task = config["data"]["split_method"] == "random"
     task_sizes = (
@@ -1396,36 +1401,21 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description=(
-            "Regenerate split-specific RXNFP embeddings, then inspect the HTE data split"
-        )
+        description="Prepare missing/stale data caches and inspect the HTE data split"
     )
     parser.add_argument("--config", default="configs/demo.yaml")
     parser.add_argument(
         "--require-embeddings",
         action="store_true",
         help=(
-            "Deprecated compatibility flag; src.data now always regenerates and "
-            "validates the embedding caches"
+            "Compatibility flag; caches are always checked and prepared as needed"
         ),
     )
+    parser.add_argument("--overwrite", action="store_true", help="Recompute RXNFP vectors and rebuild split files")
     args = parser.parse_args()
-    config = load_config(args.config)
-
-    # Import lazily so importing src.data from training/evaluation never loads
-    # RXNFP. The CLI intentionally rebuilds all split artifacts on every run,
-    # ensuring that changes to split_method, split_ratios or seed cannot leave
-    # stale cache metadata behind.
-    from .rxnfp_features import precompute_rxnfp
-
-    precompute_rxnfp(config)
-    print(
-        json.dumps(
-            inspect_data(config, require_embeddings=True),
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
+    data = ReactionTaskDataModule(load_config(args.config), rebuild_cache=args.overwrite)
+    data.setup()
+    print(json.dumps(data.summary(), indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

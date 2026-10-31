@@ -1,0 +1,94 @@
+# No test-time optimization. Train the mean first, then its residual distribution.
+seed: 42
+logging:
+  wandb:
+    enabled: true
+    project: RDNP
+    name: rdnp_context_residual.suzuki_miyaura_perera
+data:
+  dataset: suzuki_miyaura_perera
+  split_method: substrate
+  split_ratios: [0.7, 0.15, 0.15]
+  min_task_size: 10
+  use_context: true
+  context_percentages: [0, 1.25, 2.5, 5, 10, 20, 40]
+  min_context: 1
+  # Diffusion keeps joint context tokens; ONLY held-out points supervise the mean.
+  include_context_in_target: true
+  task_batch_size: 1
+  num_workers: 0
+rxnfp:
+  embedding_dim: 256
+  model_name: bert_ft
+  batch_size: 32
+  force_cpu: true
+model:
+  hidden_dim: 128
+  num_heads: 8
+  context_layers: 4
+  target_layers: 4
+  mean_layers: 2
+  dropout: 0.1
+  mean_mode: context_residual
+  mean_target_self_attention: false
+  adapter_local: true
+  adapter_global_shrinkage: 4.0
+  adapter_local_shrinkage: 8.0
+  condition_embedding_dims:
+    electrophile: 64
+    reagent: 64
+    catalyst: 64
+    ligand: 64
+    base: 64
+    solvent: 64
+    additive: 64
+  time_embedding_dim: 64
+diffusion:
+  prediction_type: v
+  residual_scale: 0.1
+  steps: 100
+  beta_start: 0.0001
+  beta_end: 0.02
+  schedule: cosine
+  sampling_steps: 100
+  ddim_eta: 0.5
+  clip_denoised: false
+  center_yields: false
+  inpaint_context: true
+training:
+  stage: mean
+  cuda_visible_devices: "0"
+  lr: 0.0001
+  weight_decay: 0.0001
+  max_epochs: 100
+  check_val_every_n_epoch: 5
+  patience: 50
+  accelerator: auto
+  devices: 1
+  precision: 32-true
+  gradient_clip_val: 1.0
+  log_every_n_steps: 1
+  mean_loss_weight: 10.0
+  diffusion_loss_weight: 1.0
+  mean_loss_on_unobserved: true
+  prior_loss_weight: 0.1
+  task_shift_std: 0.1
+  task_scale_std: 0.15
+  validation_draws: 3
+  validation_context_percentages: [0, 2.5, 5, 10, 20]
+  validation_samples: 8
+  validation_sampling_steps: 100
+  validation_context_percentage: 10
+  checkpoint_monitor: auto
+evaluation:
+  cuda_visible_devices: "0"
+  context_percentages: [0, 2.5, 5, 10, 20]
+  fixed_targets: true
+  repeats: 5
+  num_samples: 50
+  sample_batch_size: 10
+  sampling_steps: 100
+  interval_level: 0.95
+  variance_floor: 0.0001
+  feasibility_yield_threshold: 0.20
+  device: auto

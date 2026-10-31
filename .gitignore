@@ -20,6 +20,9 @@ logs/
 *.out
 wandb/
 checkpoints/
+outputs/
+data/**/.prepare.lock
+data/**/.*.tmp
 
 # model
 *.pt
