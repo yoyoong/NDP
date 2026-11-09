@@ -81,7 +81,6 @@ class GlobalTaskTests(unittest.TestCase):
                 "num_heads": 2,
                 "context_layers": 1,
                 "target_layers": 1,
-                "mean_layers": 1,
                 "time_embedding_dim": 4,
                 "condition_embedding_dims": {"ligand": 2},
             },
@@ -90,12 +89,12 @@ class GlobalTaskTests(unittest.TestCase):
                 "beta_start": 0.0001,
                 "beta_end": 0.02,
                 "schedule": "cosine",
-                "inpaint_context": True,
             },
-            "training": {"lr": 0.001, "mean_loss_weight": 1.0},
+            "training": {"lr": 0.001, "mean_loss_weight": 1.0,
+                         "validation_context_percentages": [0, 50], "validation_draws": 1,
+                         "validation_samples": 2, "validation_sampling_steps": 2},
             "evaluation": {
                 "device": "cpu",
-                "context_percentages": [0.0, 50.0],
                 "repeats": 2,
                 "num_samples": 2,
                 "sample_batch_size": 1,
@@ -210,138 +209,129 @@ class GlobalTaskTests(unittest.TestCase):
         config["data"].update(split_method="random", use_context=False)
         self.assertFalse(resolve_dataset_config(config)["data"]["use_context"])
 
-    def test_joint_loss_trains_context_encoder_and_handles_no_mean_head(self):
+    def test_joint_loss_trains_context_encoder(self):
         data = self.build_data()
-        for weight in (1.0, 0.0):
-            with self.subTest(mean_loss_weight=weight):
-                self.config["training"]["mean_loss_weight"] = weight
-                model = self.build_model(data)
-                output = model.training_task_loss(data.tasks["train"][0])
-                self.assertTrue(torch.isfinite(output["loss"]))
-                output["loss"].backward()
-                self.assertTrue(any(
-                    parameter.grad is not None and parameter.grad.abs().sum() > 0
-                    for parameter in model.context_encoder.parameters()
-                ))
-                validation = model.validation_task_loss(data.tasks["val"][0], 0)
-                self.assertTrue(torch.isfinite(validation["loss"]))
+        model = self.build_model(data)
+        output = model.training_task_loss(data.tasks['train'][0])
+        self.assertTrue(torch.isfinite(output['loss']))
+        output['loss'].backward()
+        self.assertTrue(any(
+            p.grad is not None and p.grad.abs().sum() > 0 for p in model.context_encoder.parameters()
+        ))
 
-    def test_train_checkpoint_and_fewshot_evaluation(self):
+    def test_train_checkpoint_and_context_evaluation_use_same_distributions(self):
         data = self.build_data()
         model = self.build_model(data)
         pl, _, _ = lightning_imports()
         trainer = pl.Trainer(
-            accelerator="cpu", devices=1, fast_dev_run=True, logger=False,
+            accelerator='cpu', devices=1, fast_dev_run=True, logger=False,
             enable_checkpointing=False, enable_progress_bar=False,
             enable_model_summary=False, default_root_dir=str(self.root),
         )
         trainer.fit(model, datamodule=data)
-        checkpoint = self.root / "best.ckpt"
+        checkpoint = self.root / 'best.ckpt'
         trainer.save_checkpoint(checkpoint)
-        config_file = self.root / "config.yaml"
+        config_file = self.root / 'config.yaml'
         config_file.write_text(yaml.safe_dump(self.config))
-        with patch("sys.argv", [
-            "evaluate.py", "--config", str(config_file), "--checkpoint", str(checkpoint),
-            "--cpu",
-        ]), patch(
-            "evaluate._sample_in_chunks", wraps=evaluate._sample_in_chunks
-        ) as sample, contextlib.redirect_stdout(io.StringIO()):
+        with patch('sys.argv', ['evaluate.py', '--config', str(config_file), '--checkpoint', str(checkpoint), '--cpu']), contextlib.redirect_stdout(io.StringIO()):
             evaluate.main()
-        self.assertEqual(sample.call_count, 4)
-        for call in sample.call_args_list:
-            task, context_indices, target_indices = call.args[1:4]
-            context_set, target_set = set(context_indices.tolist()), set(target_indices.tolist())
-            self.assertTrue(context_set.isdisjoint(target_set))
-            self.assertEqual(context_set | target_set, set(range(len(task["y"]))))
-        output = Path(self.config["paths"]["output_dir"])
-        predictions = pd.read_csv(output / "predictions.csv")
-        contexts = pd.read_csv(output / "contexts.csv")
-        metrics = pd.read_csv(output / "metrics_by_task_context.csv")
-        self.assertIn("base_prediction_mean", predictions)
-        self.assertIn("sample_boundary_fraction", metrics)
-        metadata = json.loads((output / "evaluation_metadata.json").read_text())
-        self.assertEqual(metadata["checkpoint"], str(checkpoint.resolve()))
-        self.assertFalse(metadata["finetune"])
-        summary = pd.read_csv(output / "metrics_summary.csv")
-        self.assertEqual(set(predictions["context_repeat"]), {0, 1})
+        output = Path(self.config['paths']['output_dir'])
+        predictions = pd.read_csv(output / 'predictions.csv')
+        contexts = pd.read_csv(output / 'contexts.csv')
+        metrics = pd.read_csv(output / 'metrics_by_task_context.csv')
+        summary = pd.read_csv(output / 'metrics_summary.csv')
+        metadata = json.loads((output / 'evaluation_metadata.json').read_text())
+        self.assertEqual(metadata['checkpoint'], str(checkpoint.resolve()))
+        self.assertFalse(metadata['finetune'])
+        self.assertTrue(metadata['fixed_targets'])
+        self.assertAlmostEqual(metadata['average_r2'], metrics.r2.mean())
         for _, row in metrics.iterrows():
-            group = predictions[
-                (predictions["context_repeat"] == row["context_repeat"])
-                & (predictions["context_percentage"] == row["context_percentage"])
-            ]
-            error = group["prediction_mean"] - group["true_yield"]
-            variance = np.maximum(group["prediction_std"] ** 2, 1e-4)
-            self.assertAlmostEqual(row["mae"], np.abs(error).mean(), places=6)
-            self.assertAlmostEqual(row["rmse"], np.sqrt((error ** 2).mean()), places=6)
-            self.assertAlmostEqual(row["gaussian_nll"], (0.5 * (np.log(2 * np.pi * variance) + error ** 2 / variance)).mean(), places=3)
+            group = predictions[(predictions.context_repeat == row.context_repeat)
+                                & (predictions.context_percentage == row.context_percentage)]
+            error = group.prediction_mean - group.true_yield
+            variance = np.maximum(group.prediction_std ** 2, 1e-4)
+            self.assertAlmostEqual(row.mae, np.abs(error).mean(), places=6)
+            self.assertAlmostEqual(row.rmse, np.sqrt((error ** 2).mean()), places=6)
+            self.assertAlmostEqual(row.gaussian_nll,
+                                   (0.5 * (np.log(2 * np.pi * variance) + error ** 2 / variance)).mean(), places=3)
         for _, row in summary.iterrows():
-            group = predictions[predictions["context_percentage"] == row["context_percentage"]]
-            error = group["prediction_mean"] - group["true_yield"]
-            self.assertAlmostEqual(row["rmse"], np.sqrt((error ** 2).mean()))
-        self.assertEqual(set(predictions["task_id"]), {GLOBAL_TASK_ID})
-        self.assertEqual(set(metrics["context_percentage"]), {0.0, 50.0})
+            subset = metrics[metrics.context_percentage == row.context_percentage]
+            self.assertAlmostEqual(row.r2, subset.r2.mean())
+            self.assertAlmostEqual(row.rmse, subset.rmse.mean())
+        self.assertEqual(set(predictions.task_id), {GLOBAL_TASK_ID})
+        self.assertEqual(set(metrics.context_percentage), {0, 50})
         self.assertEqual(len(metrics), 4)
-        self.assertEqual(set(contexts["context_size"]), {3})
-        test_rows = set(data.tasks["test"][0]["row_id"].tolist())
-        self.assertTrue(set(predictions["row_id"]).issubset(test_rows))
-        for _, observed in contexts.groupby("context_repeat"):
-            self.assertEqual(len(observed), 3)
-            self.assertTrue(set(observed["row_id"]).issubset(test_rows))
-        self.assertTrue((output / "predicted_vs_true.png").exists())
-
-        fixed_output = self.root / "fixed_targets"
-        with patch("sys.argv", [
-            "evaluate.py", "--config", str(config_file), "--checkpoint", str(checkpoint),
-            "--output-dir", str(fixed_output), "--fixed-targets", "--cpu",
-        ]), contextlib.redirect_stdout(io.StringIO()):
-            evaluate.main()
-        fixed = pd.read_csv(fixed_output / "predictions.csv")
-        observed = pd.read_csv(fixed_output / "contexts.csv")
-        self.assertTrue(json.loads((fixed_output / "evaluation_metadata.json").read_text())["fixed_targets"])
-        for repeat, frame in fixed.groupby("context_repeat"):
-            row_sets = [set(group.row_id) for _, group in frame.groupby("context_percentage")]
+        self.assertEqual(set(contexts.context_size), {3})
+        test_rows = set(data.tasks['test'][0]['row_id'].tolist())
+        for repeat, frame in predictions.groupby('context_repeat'):
+            row_sets = [set(group.row_id) for _, group in frame.groupby('context_percentage')]
             self.assertEqual(row_sets[0], row_sets[1])
             self.assertEqual(len(row_sets[0]), 3)
-            self.assertTrue(row_sets[0].isdisjoint(observed.loc[observed.context_repeat == repeat, "row_id"]))
+            observed = set(contexts.loc[contexts.context_repeat == repeat, 'row_id'])
+            self.assertTrue(row_sets[0].isdisjoint(observed))
+            self.assertEqual(row_sets[0] | observed, test_rows)
+        self.assertTrue((output / 'predicted_vs_true.png').exists())
 
-    def test_mean_then_residual_training_cli_and_checkpoint_freezing(self):
+    def test_legacy_epsilon_checkpoint_transfer_preserves_mean_and_resets_head(self):
+        data = self.build_data()
+        source = self.build_model(data).eval()
+        pl, _, _ = lightning_imports()
+        source_path = self.root / 'source.ckpt'
+        torch.save({'state_dict': source.state_dict(), 'hyper_parameters': dict(source.hparams),
+                    'pytorch-lightning_version': pl.__version__}, source_path)
+        self.config['diffusion']['prediction_type'] = 'v'
+        self.config['model']['context_y_scale'] = 64.0
+        config_path = self.root / 'new.yaml'
+        config_path.write_text(yaml.safe_dump(self.config))
+        argv = ['train.py', '--config', str(config_path), '--stage', 'residual',
+                '--init-checkpoint', str(source_path), '--max-epochs', '1', '--run-name', 'transfer',
+                '--cpu', '--no-wandb']
+        with patch('sys.argv', argv), contextlib.redirect_stdout(io.StringIO()):
+            train.main()
+        target = NeuralDiffusionProcess.load_from_checkpoint(str(self.root / 'best-transfer.ckpt')).eval()
+        self.assertEqual(target.diffusion.prediction_type, 'v')
+        self.assertEqual(target.context_encoder.y_scale, 64.0)
+        context, query = torch.arange(3), torch.arange(3, 18)
+        torch.testing.assert_close(source.predict_task_mean(data.tasks['train'][0], context, query),
+                                   target.predict_task_mean(data.tasks['train'][0], context, query),
+                                   atol=1e-6, rtol=1e-5)
+
+    def test_mean_then_residual_cli_freezes_the_complete_base_predictor(self):
         self.build_data()
-        self.config["training"].update(max_epochs=5, patience=2, validation_samples=2)
-        config_file = self.root / "config.yaml"
+        self.config['training'].update(max_epochs=1, patience=2)
+        config_file = self.root / 'config.yaml'
         config_file.write_text(yaml.safe_dump(self.config))
-        mean_dir = self.root / "mean"
-        residual_dir = self.root / "residual"
-        for stage, directory in (("mean", mean_dir), ("residual", residual_dir)):
-            if stage == "residual":
-                self.config["diffusion"]["prediction_type"] = "v"
-                self.config["diffusion"]["residual_scale"] = 0.25
-                config_file.write_text(yaml.safe_dump(self.config))
-            argv = [
-                "train.py", "--config", str(config_file), "--stage", stage,
-                "--checkpoint-dir", str(directory), "--max-epochs", "1", "--cpu", "--no-wandb",
-            ]
-            if stage == "residual":
-                argv.extend(["--init-checkpoint", str(mean_dir / "best.ckpt")])
-            with patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()):
+        checkpoint_dir = self.root / 'checkpoints'
+        selected = {}
+        for stage in ('mean', 'residual'):
+            argv = ['train.py', '--config', str(config_file), '--stage', stage,
+                    '--checkpoint-dir', str(checkpoint_dir), '--max-epochs', '1', '--cpu', '--no-wandb']
+            if stage == 'residual':
+                argv.extend(['--init-checkpoint', selected['mean']['evaluation']['checkpoint']])
+            with patch('sys.argv', argv), contextlib.redirect_stdout(io.StringIO()):
                 train.main()
-        mean = NeuralDiffusionProcess.load_from_checkpoint(str(mean_dir / "best.ckpt"))
-        residual = NeuralDiffusionProcess.load_from_checkpoint(str(residual_dir / "best.ckpt"))
-        self.assertEqual(residual.training_stage, "residual")
-        self.assertEqual(residual.diffusion.prediction_type, "v")
-        self.assertEqual(residual.residual_scale, 0.25)
-        self.assertTrue((residual_dir / "last.ckpt").exists())
-        for name in ("condition_encoder", "context_encoder", "mean_predictor"):
+            config_name = 'config.yaml' if stage == 'mean' else 'config-v1.yaml'
+            selected[stage] = yaml.safe_load((checkpoint_dir / config_name).read_text())
+        mean = NeuralDiffusionProcess.load_from_checkpoint(selected['mean']['evaluation']['checkpoint'])
+        residual = NeuralDiffusionProcess.load_from_checkpoint(selected['residual']['evaluation']['checkpoint'])
+        self.assertEqual(residual.training_stage, 'residual')
+        self.assertTrue((checkpoint_dir / 'last-v1.ckpt').exists())
+        self.assertTrue(all(f.is_file() for f in checkpoint_dir.iterdir()))
+        for name in ('condition_encoder', 'context_encoder', 'mean_predictor'):
             for key, value in getattr(mean, name).state_dict().items():
                 torch.testing.assert_close(getattr(residual, name).state_dict()[key], value, atol=0, rtol=0)
-        self.assertTrue(any(
-            not torch.equal(value, residual.denoiser.state_dict()[key])
-            for key, value in mean.denoiser.state_dict().items()
-        ))
-        saved_config = yaml.safe_load((residual_dir / "config.yaml").read_text())
-        self.assertEqual(saved_config["training"]["stage"], "residual")
-        self.assertEqual(saved_config["training"]["max_epochs"], 1)
-        self.assertFalse(saved_config["logging"]["wandb"]["enabled"])
+        self.assertTrue(any(not torch.equal(value, residual.denoiser.state_dict()[key])
+                            for key, value in mean.denoiser.state_dict().items()))
+        self.assertEqual(selected['residual']['training']['stage'], 'residual')
+        self.assertFalse(selected['residual']['logging']['wandb']['enabled'])
+        # The saved stage config also supports ordinary Lightning optimizer resume.
+        argv = ['train.py', '--config', str(checkpoint_dir / 'config-v1.yaml'), '--resume',
+                '--max-epochs', '2', '--cpu', '--no-wandb']
+        with patch('sys.argv', argv), contextlib.redirect_stdout(io.StringIO()):
+            train.main()
+        last = torch.load(checkpoint_dir / 'last-v1.ckpt', weights_only=False)
+        self.assertEqual(last['global_step'], 2)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

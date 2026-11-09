@@ -278,8 +278,7 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         paths.setdefault("processed_data", str(spec["processed_data"]))
     artifact_dir = Path(paths.get("data_root", PROJECT_DIR / "data")) / dataset / split_method
     experiment_dir = Path(paths.get("output_root", PROJECT_DIR / "outputs")) / dataset / split_method
-    stage = str(resolved.get("training", {}).get("stage", "joint"))
-    checkpoint_dir = Path(paths.get("checkpoint_root", PROJECT_DIR / "checkpoints")) / dataset / split_method / stage
+    checkpoint_dir = Path(paths.get("checkpoint_root", PROJECT_DIR / "checkpoints")) / dataset / split_method
     paths.setdefault("experiment_dir", str(experiment_dir))
     legacy_embedding_cache = paths.pop("embedding_cache", None)
     paths.pop("split_file", None)
@@ -302,7 +301,7 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         missing = [name for name in SPLIT_NAMES if name not in paths["split_csvs"]]
         if missing:
             raise KeyError(f"paths.split_csvs is missing entries: {missing}")
-    paths.setdefault("output_dir", str(experiment_dir / "evaluation" / stage))
+    paths.setdefault("output_dir", str(experiment_dir))
     paths.setdefault("checkpoint_dir", str(checkpoint_dir))
     resolved.setdefault("evaluation", {}).setdefault(
         "checkpoint", str(Path(paths["checkpoint_dir"]) / "best.ckpt")
@@ -312,7 +311,7 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def context_percentages(config: Mapping[str, Any], section: str = "data") -> List[float]:
-    """One validation rule for training and evaluation context selection."""
+    """Resolve the Context percentages sampled during episodic training."""
     if not config["data"].get("use_context", True):
         return [0.0]
     values = config.get(section, {}).get("context_percentages", config["data"].get("context_percentages", []))
@@ -1403,7 +1402,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Prepare missing/stale data caches and inspect the HTE data split"
     )
-    parser.add_argument("--config", default="configs/demo.yaml")
+    parser.add_argument("--config", default="configs/rdnp.yaml")
     parser.add_argument(
         "--require-embeddings",
         action="store_true",

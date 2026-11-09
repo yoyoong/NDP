@@ -53,9 +53,9 @@ class PreprocessingTests(unittest.TestCase):
                       "checkpoint_root": str(self.root / "checkpoints")},
             "rxnfp": {"embedding_dim": 4, "model_name": "bert_ft", "force_cpu": True},
             "model": {"hidden_dim": 8, "num_heads": 2, "context_layers": 1, "target_layers": 1,
-                      "mean_layers": 1, "time_embedding_dim": 4, "condition_embedding_dims": {"ligand": 2}},
+                      "time_embedding_dim": 4, "condition_embedding_dims": {"ligand": 2}},
             "diffusion": {"steps": 4, "schedule": "cosine", "beta_start": 0.0001, "beta_end": 0.02},
-            "training": {"stage": "mean", "lr": 0.001, "max_epochs": 1, "patience": 1},
+            "training": {"stage": "joint", "validation_draws": 1, "validation_samples": 2, "validation_sampling_steps": 2, "lr": 0.001, "max_epochs": 1, "patience": 1},
             "evaluation": {"device": "cpu", "context_percentages": [0, 50], "repeats": 1,
                            "num_samples": 2, "sampling_steps": 2},
         }
@@ -191,26 +191,58 @@ class PreprocessingTests(unittest.TestCase):
         path = self.root / "config.yaml"
         checkpoints = []
         with patch("src.rxnfp_features._generate_embeddings", side_effect=self.vectors) as generate:
-            for ratios in ([0.6, 0.2, 0.2], [0.5, 0.25, 0.25]):
+            for version, ratios in enumerate(([0.6, 0.2, 0.2], [0.5, 0.25, 0.25])):
                 self.config["data"]["split_ratios"] = ratios
                 path.write_text(yaml.safe_dump(self.config))
-                with patch("sys.argv", ["train.py", "--config", str(path), "--stage", "mean", "--cpu", "--no-wandb"]), contextlib.redirect_stdout(io.StringIO()):
+                with patch("sys.argv", ["train.py", "--config", str(path), "--stage", "joint", "--cpu", "--no-wandb"]), contextlib.redirect_stdout(io.StringIO()):
                     train.main()
                 resolved = resolve_dataset_config(self.config)
-                selected = yaml.safe_load((Path(resolved["paths"]["checkpoint_dir"]) / "config.yaml").read_text())
+                config_name = "config-v1.yaml" if version else "config.yaml"
+                selected = yaml.safe_load((Path(resolved["paths"]["checkpoint_dir"]) / config_name).read_text())
                 checkpoint = Path(selected["evaluation"]["checkpoint"])
-                self.assertEqual(checkpoint.parent, self.root / "checkpoints/buchwald_hartwig_ahneman/random/mean")
+                self.assertEqual(checkpoint.parent, self.root / "checkpoints/buchwald_hartwig_ahneman/random")
                 checkpoints.append(checkpoint)
                 self.assertEqual(yaml.safe_load(checkpoint.with_suffix(".yaml").read_text())["data"]["split_ratios"], ratios)
             self.assertEqual(generate.call_count, 1)
         self.assertNotEqual(checkpoints[0], checkpoints[1])
         self.assertEqual(yaml.safe_load(checkpoints[0].with_suffix(".yaml").read_text())["data"]["split_ratios"], [0.6, 0.2, 0.2])
-        with patch("sys.argv", ["evaluate.py", "--config", str(checkpoints[1].with_suffix(".yaml")), "--cpu"]), contextlib.redirect_stdout(io.StringIO()):
+        # Inference settings come from the requested config, independently of
+        # the checkpoint's training configuration.
+        evaluation_config = yaml.safe_load(checkpoints[1].with_suffix('.yaml').read_text())
+        evaluation_config['evaluation'].update(finetune=True, finetune_steps=3, finetune_lr=0.002)
+        path.write_text(yaml.safe_dump(evaluation_config))
+        with patch("sys.argv", ["evaluate.py", "--config", str(path), "--cpu"]), contextlib.redirect_stdout(io.StringIO()):
             evaluate.main()
-        output = self.root / "outputs/buchwald_hartwig_ahneman/random/evaluation/mean"
+        output = self.root / "outputs/buchwald_hartwig_ahneman/random"
         self.assertTrue((output / "metrics_summary.csv").exists())
+        self.assertTrue((output / "predicted_vs_true.png").exists())
+        self.assertTrue(all(f.is_file() for f in output.iterdir()))
         metadata = json.loads((output / "evaluation_metadata.json").read_text())
         self.assertEqual(metadata["checkpoint"], str(checkpoints[1]))
+        self.assertTrue(metadata['finetune'])
+        self.assertEqual(metadata['finetune_steps'], 3)
+        self.assertEqual(metadata['finetune_lr'], 0.002)
+
+    def test_last_checkpoint_contains_final_weights_when_validation_worsens(self):
+        self.config["training"].update(max_epochs=2, check_val_every_n_epoch=1)
+        config_path = self.root / "config.yaml"
+        config_path.write_text(yaml.safe_dump(self.config))
+
+        def worsening_validation(model, batch, batch_idx):
+            score = torch.tensor(-float(model.current_epoch), device=model.device)
+            model.log("val/r2", score, on_step=False, on_epoch=True, batch_size=len(batch))
+            return score
+
+        with patch("src.rxnfp_features._generate_embeddings", side_effect=self.vectors), patch(
+            "src.model.NeuralDiffusionProcess.validation_step", new=worsening_validation,
+        ), patch("sys.argv", ["train.py", "--config", str(config_path), "--cpu", "--no-wandb"]), contextlib.redirect_stdout(io.StringIO()):
+            train.main()
+        directory = Path(resolve_dataset_config(self.config)["paths"]["checkpoint_dir"])
+        best = torch.load(directory / "best.ckpt", weights_only=False)
+        last = torch.load(directory / "last.ckpt", weights_only=False)
+        self.assertEqual(best["global_step"], 1)
+        self.assertEqual(last["global_step"], 2)
+
 
 
 if __name__ == "__main__":

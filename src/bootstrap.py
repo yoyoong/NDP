@@ -10,7 +10,7 @@ from typing import Optional
 import yaml
 
 
-def configure_cuda_from_cli(section: str, default_config: str = "configs/demo.yaml") -> Optional[str]:
+def configure_cuda_from_cli(section: str, default_config: str = "configs/rdnp.yaml") -> Optional[str]:
     """Restrict CUDA visibility before PyTorch performs its lazy device checks.
 
     CLI flags take precedence. An existing scheduler-provided

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
-import hashlib
-from typing import Any, Dict, Mapping, Sequence
+import math
+from copy import deepcopy
+from typing import Any, Mapping, Sequence
 
 import torch
 import torch.nn.functional as F
-from torch import nn, Tensor
+from torch import nn
 
 from .attention import ConditionalMeanPredictor, ConditionalTargetDenoiser, ContextEncoder
 from .diffusion import GaussianDiffusion
+from .evaluation import DEFAULT_CONTEXT_PERCENTAGES, context_count, evaluate_task
 from .utils import lightning_imports
 
 pl, _, _ = lightning_imports()
@@ -65,141 +67,85 @@ class ConditionEncoder(nn.Module):
 
 
 class NeuralDiffusionProcess(pl.LightningModule):
-    """Conditional residual diffusion neural process (R-DNP)."""
+    """ANP conditional mean plus epsilon-prediction residual diffusion."""
 
-    def __init__(
-        self,
-        model_cfg: Mapping[str, Any],
-        diffusion_cfg: Mapping[str, Any],
-        training_cfg: Mapping[str, Any],
-        vocab_sizes: Mapping[str, int],
-        categorical_names: Sequence[str],
-        continuous_dim: int,
-        rxnfp_dim: int,
-        context_ratios: Sequence[float],
-        min_context: int = 3,
-        include_context_in_target: bool = True,
-    ):
+    def __init__(self, model_cfg: Mapping[str, Any], diffusion_cfg: Mapping[str, Any],
+                 training_cfg: Mapping[str, Any], vocab_sizes: Mapping[str, int],
+                 categorical_names: Sequence[str], continuous_dim: int, rxnfp_dim: int,
+                 context_ratios: Sequence[float], min_context: int = 1):
         super().__init__()
-        # Plain containers make checkpoint restoration independent of the YAML loader.
-        model_cfg = dict(model_cfg)
-        diffusion_cfg = dict(diffusion_cfg)
-        training_cfg = dict(training_cfg)
-        vocab_sizes = dict(vocab_sizes)
-        categorical_names = list(categorical_names)
+        model_cfg, diffusion_cfg, training_cfg = dict(model_cfg), dict(diffusion_cfg), dict(training_cfg)
+        vocab_sizes, categorical_names = dict(vocab_sizes), list(categorical_names)
         context_ratios = list(context_ratios)
         self.save_hyperparameters()
-
         self.condition_encoder = ConditionEncoder(
-            rxnfp_dim=rxnfp_dim,
-            categorical_names=categorical_names,
-            vocab_sizes=vocab_sizes,
-            embedding_dims=model_cfg["condition_embedding_dims"],
-            continuous_dim=continuous_dim,
+            rxnfp_dim, categorical_names, vocab_sizes, model_cfg["condition_embedding_dims"], continuous_dim,
         )
         x_dim = self.condition_encoder.output_dim
-        hidden = int(model_cfg["hidden_dim"])
-        heads = int(model_cfg["num_heads"])
+        hidden, heads = int(model_cfg["hidden_dim"]), int(model_cfg["num_heads"])
         dropout = float(model_cfg.get("dropout", 0.0))
         self.context_encoder = ContextEncoder(
-            x_dim=x_dim,
-            hidden_dim=hidden,
-            num_heads=heads,
-            layers=int(model_cfg["context_layers"]),
-            dropout=dropout,
+            x_dim, hidden, heads, int(model_cfg["context_layers"]), dropout,
             y_scale=float(model_cfg.get("context_y_scale", 1.0)),
         )
+        self.mean_predictor = ConditionalMeanPredictor(x_dim, hidden, heads, dropout)
         self.denoiser = ConditionalTargetDenoiser(
-            x_dim=x_dim,
-            hidden_dim=hidden,
-            num_heads=heads,
-            target_layers=int(model_cfg["target_layers"]),
-            time_embedding_dim=int(model_cfg["time_embedding_dim"]),
-            dropout=dropout,
+            x_dim, hidden, heads, int(model_cfg["target_layers"]), int(model_cfg["time_embedding_dim"]), dropout,
         )
-        self.mean_predictor = ConditionalMeanPredictor(
-            x_dim=x_dim,
-            hidden_dim=hidden,
-            num_heads=heads,
-            layers=int(model_cfg.get("mean_layers", 2)),
-            dropout=dropout,
-            mode=str(model_cfg.get("mean_mode", "attention")),
-            target_self_attention=bool(model_cfg.get("mean_target_self_attention", True)),
-            adapter_local=bool(model_cfg.get("adapter_local", True)),
-            global_shrinkage=float(model_cfg.get("adapter_global_shrinkage", 4.0)),
-            local_shrinkage=float(model_cfg.get("adapter_local_shrinkage", 8.0)),
-        )
-        self.center_yields = bool(diffusion_cfg.get("center_yields", False))
-        self.residual_scale = float(diffusion_cfg.get("residual_scale", 1.0))
-        if self.residual_scale <= 0.0:
-            raise ValueError("diffusion.residual_scale must be positive")
-        self.inpaint_context = bool(diffusion_cfg.get("inpaint_context", False))
         self.diffusion = GaussianDiffusion(
-            steps=int(diffusion_cfg["steps"]),
-            beta_start=float(diffusion_cfg["beta_start"]),
-            beta_end=float(diffusion_cfg["beta_end"]),
-            schedule=diffusion_cfg.get("schedule", "linear"),
-            # Residuals have no yield bounds, even when old configs request clipping.
-            clip_denoised=False,
+            steps=int(diffusion_cfg.get("steps", 1000)), beta_start=float(diffusion_cfg.get("beta_start", 1e-4)),
+            beta_end=float(diffusion_cfg.get("beta_end", 0.02)), schedule=str(diffusion_cfg.get("schedule", "linear")),
             prediction_type=str(diffusion_cfg.get("prediction_type", "epsilon")),
         )
-        self.context_ratios = context_ratios
-        self.min_context = int(min_context)
-        self.include_context_in_target = bool(include_context_in_target)
-        self.learning_rate = float(training_cfg["lr"])
-        self.weight_decay = float(training_cfg.get("weight_decay", 0.0))
-        self.validation_draws = int(training_cfg.get("validation_draws", 1))
-        self.validation_samples = int(training_cfg.get("validation_samples", 0))
-        self.validation_sampling_steps = int(training_cfg.get("validation_sampling_steps", self.diffusion.steps))
-        self.validation_context_percentage = float(training_cfg.get("validation_context_percentage", 10.0))
+        if self.diffusion.prediction_type == "v":
+            nn.init.zeros_(self.denoiser.output[-1].weight)
+            nn.init.zeros_(self.denoiser.output[-1].bias)
+        if not context_ratios or any(not 0 <= ratio < 1 for ratio in context_ratios) or min_context < 0:
+            raise ValueError("Require context_ratios in [0, 1) and nonnegative min_context")
+        self.context_ratios, self.min_context = context_ratios, min_context
         self.mean_loss_weight = float(training_cfg.get("mean_loss_weight", 1.0))
-        self.mean_loss_on_unobserved = bool(training_cfg.get("mean_loss_on_unobserved", False))
-        self.prior_loss_weight = float(training_cfg.get("prior_loss_weight", 0.0))
-        self.task_shift_std = float(training_cfg.get("task_shift_std", 0.0))
-        self.task_scale_std = float(training_cfg.get("task_scale_std", 0.0))
-        self.validation_context_percentages = list(training_cfg.get("validation_context_percentages", []))
         self.diffusion_loss_weight = float(training_cfg.get("diffusion_loss_weight", 1.0))
-        if min(self.mean_loss_weight, self.diffusion_loss_weight) < 0.0:
-            raise ValueError("Loss weights must be non-negative")
-        if min(self.prior_loss_weight, self.task_shift_std, self.task_scale_std) < 0.0:
-            raise ValueError("Prior loss weight and task augmentation scales must be non-negative")
-        if any(not 0.0 <= p < 100.0 for p in self.validation_context_percentages):
-            raise ValueError("validation_context_percentages must lie in [0,100)")
-        if not context_ratios or any(ratio < 0.0 or ratio >= 1.0 for ratio in context_ratios):
-            raise ValueError("context_ratios must contain values in [0, 1)")
-        if self.validation_draws < 1:
-            raise ValueError("validation_draws must be positive")
-        if self.validation_samples < 0 or not 0.0 <= self.validation_context_percentage < 100.0:
-            raise ValueError("Invalid validation sample count or context percentage")
+        self.task_shift_std = float(training_cfg.get("task_shift_std", 0.0))
+        if not math.isfinite(self.task_shift_std) or self.task_shift_std < 0:
+            raise ValueError("training.task_shift_std must be finite and nonnegative")
+        if min(self.mean_loss_weight, self.diffusion_loss_weight) < 0:
+            raise ValueError("Loss weights must be nonnegative")
+        self.validation_context_percentages = list(map(float, training_cfg.get(
+            "validation_context_percentages", DEFAULT_CONTEXT_PERCENTAGES,
+        )))
+        if (not self.validation_context_percentages or
+                len(set(self.validation_context_percentages)) != len(self.validation_context_percentages) or
+                any(not 0 <= p < 100 for p in self.validation_context_percentages)):
+            raise ValueError("validation_context_percentages must be distinct values in [0, 100)")
+        self.validation_draws = int(training_cfg.get("validation_draws", 3))
+        self.validation_samples = int(training_cfg.get("validation_samples", 8))
+        self.validation_sampling_steps = int(training_cfg.get(
+            "validation_sampling_steps", diffusion_cfg.get("sampling_steps", self.diffusion.steps),
+        ))
+        self.validation_seed = int(training_cfg.get("validation_seed", 42))
+        if min(self.validation_draws, self.validation_samples) < 1:
+            raise ValueError("validation_draws and validation_samples must be positive")
         self.set_training_stage(str(training_cfg.get("stage", "joint")))
 
     def set_training_stage(self, stage: str) -> None:
         if stage not in {"mean", "residual", "joint"}:
-            raise ValueError("training.stage must be 'mean', 'residual' or 'joint'")
-        if (stage == "mean" and self.mean_loss_weight == 0.0) or (
-            stage == "residual" and self.diffusion_loss_weight == 0.0
-        ) or (stage == "joint" and self.mean_loss_weight + self.diffusion_loss_weight == 0.0):
-            raise ValueError("The active training stage requires a positive loss weight")
+            raise ValueError("training.stage must be mean, residual or joint")
+        if stage in {"mean", "joint"} and self.mean_loss_weight <= 0:
+            raise ValueError("Mean/joint training requires mean_loss_weight > 0")
+        if stage in {"residual", "joint"} and self.diffusion_loss_weight <= 0:
+            raise ValueError("Residual/joint training requires diffusion_loss_weight > 0")
         self.training_stage = stage
         self.hparams["training_cfg"]["stage"] = stage
-        for module in (self.condition_encoder, self.mean_predictor):
+        for module in (self.condition_encoder, self.context_encoder, self.mean_predictor):
             module.requires_grad_(stage != "residual")
-        # The explicit mean does not use this encoder. It must be trained by
-        # diffusion rather than frozen at its mean-stage random initialization.
-        self.context_encoder.requires_grad_(
-            stage != "residual" or getattr(self.mean_predictor, "mode", "attention") == "context_residual"
-        )
         self.denoiser.requires_grad_(stage != "mean")
         self.train(self.training)
 
     def train(self, mode: bool = True):
         super().train(mode)
-        # Freezing parameters alone does not disable dropout in the base predictor.
+        # A frozen mean must also have deterministic dropout during residual training.
         if self.training_stage == "residual":
-            frozen = [self.condition_encoder, self.mean_predictor]
-            if getattr(self.mean_predictor, "mode", "attention") != "context_residual":
-                frozen.append(self.context_encoder)
-            for module in frozen:
+            for module in (self.condition_encoder, self.context_encoder, self.mean_predictor):
                 module.eval()
         elif self.training_stage == "mean":
             self.denoiser.eval()
@@ -208,322 +154,194 @@ class NeuralDiffusionProcess(pl.LightningModule):
     def _encode_task_x(self, task: Mapping[str, Any]) -> torch.Tensor:
         return self.condition_encoder(task["rxnfp"], task["categorical"], task["continuous"])
 
-    def _to_diffusion_y(self, y: torch.Tensor) -> torch.Tensor:
-        return y * 2.0 - 1.0 if self.center_yields else y
-
-    def _from_diffusion_y(self, y: torch.Tensor) -> torch.Tensor:
-        return (y + 1.0) / 2.0 if self.center_yields else y
-
-    def _predict_mean(self, x_target, context, x_context, y_context):
-        # Keep the legacy two-argument interface and checkpoints fully usable.
-        if getattr(self.mean_predictor, "mode", "attention") == "context_residual":
-            return self.mean_predictor(x_target, context, x_context, y_context)
-        return self.mean_predictor(x_target, context)
-
-    def _draw_context_target(
-        self, count: int, device: torch.device, generator: torch.Generator | None = None,
-    ):
-        if count < 2:
-            raise ValueError("Each task needs at least two observations")
-        ratio_index = int(torch.randint(
-            len(self.context_ratios), (1,), device=device, generator=generator,
-        ).item())
-        ratio = self.context_ratios[ratio_index]
-        context_count = max(self.min_context, int(round(count * ratio))) if ratio > 0.0 else 0
-        context_count = min(context_count, count - 1)
-        permutation = torch.randperm(count, device=device, generator=generator)
-        context_indices = permutation[:context_count]
-        target_indices = torch.arange(count, device=device) if self.include_context_in_target else permutation[context_count:]
-        return context_indices, target_indices
-
-    def loss_for_indices(
-        self,
-        task: Mapping[str, Any],
-        context_indices: torch.Tensor,
-        target_indices: torch.Tensor,
-        timestep: torch.Tensor,
-        noise: torch.Tensor | None = None,
-    ) -> Dict[str, Tensor]:
+    def _conditioning(self, task, context_indices, target_indices):
         x = self._encode_task_x(task)
-        y = task["y"]
-        x_context = x[context_indices].unsqueeze(0)
-        y_context = self._to_diffusion_y(y[context_indices]).unsqueeze(0)
+        context = self.context_encoder(
+            x[context_indices].unsqueeze(0), task["y"][context_indices].unsqueeze(0),
+        ) if context_indices.numel() else None
         x_target = x[target_indices].unsqueeze(0)
-        y0 = self._to_diffusion_y(y[target_indices]).unsqueeze(0)
-        context = (
-            self.context_encoder(x_context, y_context)
-            if context_indices.numel() > 0
-            else None
-        )
-        predicted_mean = self._predict_mean(x_target, context, x_context, y_context)
-        supervised = (~torch.isin(target_indices, context_indices)
-                      if self.mean_loss_on_unobserved else torch.ones_like(target_indices, dtype=torch.bool))
-        if not supervised.any():
-            raise ValueError("Mean supervision requires at least one unobserved target")
-        mean_loss = F.mse_loss(predicted_mean[:, supervised], y0[:, supervised])
-        if self.prior_loss_weight > 0.0:
-            # Retain an identifiable task-independent prior while the adapter is
-            # trained through held-out prediction error, never context fitting.
-            prior = self.mean_predictor.prior(x_target)
-            mean_loss = mean_loss + self.prior_loss_weight * F.mse_loss(prior[:, supervised], y0[:, supervised])
+        return x_target, context, self.mean_predictor(x_target, context)
+
+    def _draw_context_target(self, count: int, device: torch.device):
+        if count < 2:
+            raise ValueError("Each training task needs at least two observations")
+        ratio = self.context_ratios[int(torch.randint(len(self.context_ratios), (1,), device=device))]
+        size = context_count(count, ratio * 100, self.min_context)
+        permutation = torch.randperm(count, device=device)
+        return permutation[:size], permutation[size:]
+
+    @torch.inference_mode(False)
+    def _adapt_conditioning(self, task, context_indices, target_indices, *, steps: int, lr: float):
+        """Adapt a local output head on Y_C and return (X_T, H_C, mu_T).
+
+        Features are deterministic and detached. The local Adam optimizer and
+        head are discarded after this call, with no higher-order gradients.
+        Disabling inference mode here allows adaptation inside inference callers.
+        """
+        if not context_indices.numel() or not target_indices.numel():
+            raise ValueError("Output-head adaptation requires nonempty context and targets")
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+            raise ValueError("finetune_steps must be a positive integer")
+        lr = float(lr)
+        if not math.isfinite(lr) or lr <= 0:
+            raise ValueError("finetune_lr must be finite and positive")
+        modules = (self.condition_encoder, self.context_encoder, self.mean_predictor)
+        modes = [(child, child.training) for module in modules for child in module.modules()]
+        try:
+            for module in modules:
+                module.eval()
+            with torch.no_grad(), torch.autocast(device_type=task["y"].device.type, enabled=False):
+                x = self._encode_task_x(task)
+                context = self.context_encoder(
+                    x[context_indices].unsqueeze(0), task["y"][context_indices].unsqueeze(0),
+                )
+                context_features = self.mean_predictor.features(x[context_indices].unsqueeze(0), context).float()
+                x_target = x[target_indices].unsqueeze(0)
+                target_features = self.mean_predictor.features(x_target, context).float()
+                context_y = task["y"][context_indices].unsqueeze(0).detach().float()
+        finally:
+            # Preserve individual dropout modes as well as frozen-stage modes.
+            for module, mode in modes:
+                module.training = mode
+        adapted_head = deepcopy(self.mean_predictor.output).float().eval().requires_grad_(True)
+        optimizer = torch.optim.Adam(adapted_head.parameters(), lr=lr)
+        with torch.enable_grad(), torch.autocast(device_type=context_features.device.type, enabled=False):
+            for _ in range(steps):
+                optimizer.zero_grad(set_to_none=True)
+                inner_loss = F.mse_loss(adapted_head(context_features), context_y)
+                if not torch.isfinite(inner_loss):
+                    raise FloatingPointError("Non-finite output-head context loss")
+                inner_loss.backward()
+                optimizer.step()
+            with torch.no_grad():
+                mean = adapted_head(target_features).detach()
+        if not torch.isfinite(mean).all():
+            raise FloatingPointError("Non-finite adapted target mean")
+        return x_target, context, mean
+
+    def _sampling_conditioning(self, task, context_indices, target_indices, *,
+                               finetune: bool, finetune_steps: int, finetune_lr: float):
+        if not isinstance(finetune, bool):
+            raise ValueError("finetune must be a boolean")
+        if finetune and context_indices.numel():
+            return self._adapt_conditioning(
+                task, context_indices, target_indices, steps=finetune_steps, lr=finetune_lr,
+            )
+        return self._conditioning(task, context_indices, target_indices)
+
+    def loss_for_indices(self, task, context_indices, target_indices, timestep, noise=None) -> dict:
+        if target_indices.numel() == 0 or torch.isin(target_indices, context_indices).any():
+            raise ValueError("Loss targets must be nonempty and disjoint from context")
+        x_target, context, mean = self._conditioning(task, context_indices, target_indices)
+        truth = task["y"][target_indices].unsqueeze(0)
+        mean_loss = F.mse_loss(mean, truth)
         diffusion_loss = mean_loss.new_zeros(())
         if self.training_stage != "mean":
-            # The supervised mean head defines a fixed residual target. Diffusion
-            # cannot improve its objective by moving the mean through either path.
-            base_mean = predicted_mean.detach()
-            residual = (y0 - base_mean) / self.residual_scale
-            noisy_residual, noise = self.diffusion.q_sample(residual, timestep, noise=noise)
-            prediction = self.denoiser(
-                noisy_residual, x_target, timestep, context, base_mean,
-            )
-            target = self.diffusion.training_target(residual, noise, timestep)
-            diffusion_loss = F.mse_loss(prediction, target)
+            base_mean = mean.detach()
+            residual = truth - base_mean
+            noisy_residual, epsilon = self.diffusion.q_sample(residual, timestep, noise)
+            output = self.denoiser(noisy_residual, x_target, timestep, context, base_mean)
+            _, predicted_epsilon = self.diffusion.model_predictions(noisy_residual, timestep, output)
+            diffusion_loss = F.mse_loss(predicted_epsilon, epsilon)
+        loss = self.diffusion_loss_weight * diffusion_loss
+        if self.training_stage != "residual":
+            loss = loss + self.mean_loss_weight * mean_loss
+        return {"loss": loss, "mean_loss": mean_loss, "diffusion_loss": diffusion_loss}
 
-        if self.training_stage == "mean":
-            loss = self.mean_loss_weight * mean_loss
-        elif self.training_stage == "residual":
-            loss = self.diffusion_loss_weight * diffusion_loss
-        else:
-            loss = self.diffusion_loss_weight * diffusion_loss + self.mean_loss_weight * mean_loss
-        return {
-            'loss': loss,
-            'diffusion_loss': diffusion_loss,
-            'mean_loss': mean_loss
-        }
+    def training_task_loss(self, task) -> dict:
+        context, target = self._draw_context_target(len(task["y"]), task["y"].device)
+        time = torch.randint(self.diffusion.steps, (1,), device=task["y"].device)
+        if self.training and self.training_stage != "residual" and context.numel() and self.task_shift_std:
+            # With only a few unique substrate fingerprints, memorizing task IDs
+            # can solve the training set without using Y_C. Give the SAME task a
+            # different response each episode; both C and T share that response.
+            # K=0 remains unaugmented because its shift cannot be inferred.
+            shift = torch.randn((), device=task["y"].device) * self.task_shift_std
+            task = {**task, "y": (task["y"] + shift).clamp(0, 1)}
+        return self.loss_for_indices(task, context, target, time)
 
-    def _augment_training_task(self, task: Mapping[str, Any]) -> Mapping[str, Any]:
-        if self.training_stage != "residual" and (self.task_shift_std or self.task_scale_std):
-            # A single transform applies to the ENTIRE training task. The model
-            # must infer the changed response from observed labels only.
-            task = dict(task)
-            y = task["y"]
-            shift = torch.randn((), device=y.device) * self.task_shift_std
-            scale = (torch.randn((), device=y.device) * self.task_scale_std).exp()
-            task["y"] = (y * scale + shift).clamp(0.0, 1.0)
-        return task
+    def training_step(self, batch, batch_idx):
+        outputs = [self.training_task_loss(task) for task in batch]
+        losses = {key: torch.stack([row[key] for row in outputs]).mean() for key in outputs[0]}
+        self.log_dict({f"train/{key}": value for key, value in losses.items()},
+                      on_step=True, on_epoch=True, prog_bar=True, batch_size=len(batch))
+        return losses["loss"]
 
-    def training_task_loss(self, task: Mapping[str, Any]) -> Dict[str, Tensor]:
-        task = self._augment_training_task(task)
-        y = task["y"]
-        context_indices, target_indices = self._draw_context_target(len(y), y.device)
-        timestep = torch.randint(self.diffusion.steps, (1,), device=y.device)
-        return self.loss_for_indices(task, context_indices, target_indices, timestep)
+    def validation_step(self, batch, batch_idx):
+        # Equal weight for each task, repeat and context percentage, including K=0.
+        rows = [row for task in batch for row in evaluate_task(
+            self, task, self.validation_context_percentages, repeats=self.validation_draws,
+            num_samples=self.validation_samples, sampling_steps=self.validation_sampling_steps,
+            eta=float(self.hparams["diffusion_cfg"].get("ddim_eta", 0.0)), seed=self.validation_seed,
+            mean_only=self.training_stage == "mean",
+        )]
+        r2 = self._metric_mean([row["r2"] for row in rows])
+        self.log("val/r2", r2, on_step=False, on_epoch=True, prog_bar=True, batch_size=len(batch), sync_dist=True)
+        for name in ("base_r2", "base_rmse", "sample_boundary_fraction", "mean_predictive_std"):
+            self.log(f"val/{name}", self._metric_mean([row[name] for row in rows]),
+                     on_step=False, on_epoch=True, batch_size=len(batch), sync_dist=True,
+                     prog_bar=name in {"base_r2", "sample_boundary_fraction"})
+        for percentage in self.validation_context_percentages:
+            score = self._metric_mean([row["r2"] for row in rows if row["context_percentage"] == percentage])
+            self.log(f"val/r2_context_{percentage:g}", score, on_step=False, on_epoch=True,
+                     batch_size=len(batch), sync_dist=True)
+        return r2
 
-    def training_step(self, batch: Any, batch_idx: int) -> torch.Tensor:
-        task_outputs = [self.training_task_loss(task) for task in batch]
-        loss = torch.stack([output["loss"] for output in task_outputs]).mean()
-        diffusion_loss = torch.stack([output["diffusion_loss"] for output in task_outputs]).mean()
-        mean_loss = torch.stack([output["mean_loss"] for output in task_outputs]).mean()
-        self.log_dict(
-            {
-                "train/loss": loss,
-                "train/diffusion_loss": diffusion_loss,
-                "train/mean_loss": mean_loss,
-            },
-            on_step=True, on_epoch=False, prog_bar=True, batch_size=len(batch)
-        )
-        return loss
-
-    def validation_task_loss(self, task: Mapping[str, Any], draw: int) -> Dict[str, Tensor]:
-        y = task["y"]
-        generator = torch.Generator(device=y.device)
-        task_seed = int(hashlib.sha1(str(task["task_id"]).encode("utf-8")).hexdigest()[:8], 16)
-        validation_seed = task_seed + draw * 1009
-        generator.manual_seed(validation_seed)
-
-        context_indices, target_indices = self._draw_context_target(len(y), y.device, generator)
-        # Keep the context split, noise and timestep fixed across epochs.
-        if self.validation_draws == 1:
-            time_value = self.diffusion.steps // 2
-        else:
-            time_value = round(draw * (self.diffusion.steps - 1) / (self.validation_draws - 1))
-        timestep = torch.tensor([time_value], dtype=torch.long, device=y.device)
-
-        target_y = self._to_diffusion_y(y[target_indices]).unsqueeze(0)
-        noise = torch.randn(target_y.shape, generator=generator, device=y.device, dtype=target_y.dtype)
-        return self.loss_for_indices(task, context_indices, target_indices, timestep, noise)
-
-    def validation_step(self, batch: Any, batch_idx: int) -> torch.Tensor:
-        task_outputs = [self.validation_task_loss(task, draw) for task in batch
-            for draw in range(self.validation_draws)
-        ]
-        loss = torch.stack([output["loss"] for output in task_outputs]).mean()
-        self.log_dict(
-            {f"val/{key}": torch.stack([output[key] for output in task_outputs]).mean()
-             for key in ("loss", "mean_loss", "diffusion_loss")},
-            on_step=False, on_epoch=True, prog_bar=True, batch_size=len(batch),
-        )
-        if self.validation_context_percentages:
-            mean_metrics = [self.validation_mean_metrics(task) for task in batch]
-            self.log_dict(
-                {f"val/{key}": torch.stack([row[key] for row in mean_metrics]).mean()
-                 for key in mean_metrics[0]},
-                on_step=False, on_epoch=True, batch_size=len(batch),
-            )
-        if self.validation_samples > 0 and self.training_stage != "mean":
-            sample_metrics = [self.validation_sample_metrics(task) for task in batch]
-            self.log_dict(
-                {f"val/{key}": torch.stack([row[key] for row in sample_metrics]).mean()
-                 for key in sample_metrics[0]},
-                on_step=False, on_epoch=True, batch_size=len(batch),
-            )
-        return loss
-
-    @torch.no_grad()
-    def validation_mean_metrics(self, task: Mapping[str, Any]) -> Dict[str, Tensor]:
-        """Equal-weight context levels, identical held-out points and query grid."""
-        y = task["y"]
-        seed = int(hashlib.sha1(str(task["task_id"]).encode()).hexdigest()[:8], 16) + 1543
-        generator = torch.Generator(device=y.device).manual_seed(seed)
-        permutation = torch.randperm(len(y), device=y.device, generator=generator)
-        percentages = sorted(set([0.0, *self.validation_context_percentages]))
-        counts = [min(max(self.min_context, round(len(y) * p / 100)), len(y) - 1) if p else 0
-                  for p in percentages]
-        probe = permutation[max(counts):]
-        query = torch.arange(len(y), device=y.device)
-        mse, mae = [], []
-        prior_mse = None
-        for count in counts:
-            prediction = self.predict_task_mean(task, permutation[:count], query)[probe]
-            error = prediction - y[probe, 0]
-            if count == 0:
-                prior_mse = error.square().mean()
-            else:
-                mse.append(error.square().mean())
-                mae.append(error.abs().mean())
-        context_mse = torch.stack(mse).mean() if mse else prior_mse
-        return {"context_mse": context_mse,
-                "context_mae": torch.stack(mae).mean() if mae else error.abs().mean(),
-                "prior_mse": prior_mse, "context_gain_mse": prior_mse - context_mse}
-
-    @torch.no_grad()
-    def validation_sample_metrics(self, task: Mapping[str, Any]) -> Dict[str, Tensor]:
-        """Check generation on held-out points, using validation data only."""
-        y = task["y"]
-        seed = int(hashlib.sha1(str(task["task_id"]).encode()).hexdigest()[:8], 16) + 7919
-        generator = torch.Generator(device=y.device).manual_seed(seed)
-        ratio = self.validation_context_percentage / 100.0 if any(self.context_ratios) else 0.0
-        count = min(max(self.min_context, round(len(y) * ratio)), len(y) - 1) if ratio > 0 else 0
-        permutation = torch.randperm(len(y), device=y.device, generator=generator)
-        context_indices, target_indices = permutation[:count], permutation[count:]
-        devices = [y.device.index] if y.is_cuda else []
-        with torch.random.fork_rng(devices=devices):
-            torch.random.default_generator.manual_seed(seed)
-            if y.is_cuda:
-                torch.cuda.default_generators[y.device.index].manual_seed(seed)
-            samples = self.sample_task(
-                task, context_indices, target_indices, self.validation_samples,
-                self.validation_sampling_steps, eta=float(self.hparams["diffusion_cfg"].get("ddim_eta", 1.0)),
-            )
-        truth = y[target_indices, 0]
-        mean = self.predict_task_mean(task, context_indices, target_indices)
-        error = samples.mean(dim=0) - truth
-        return {
-            "sample_mse": error.square().mean(),
-            "sample_mae": error.abs().mean(),
-            "base_mse": (mean - truth).square().mean(),
-            "base_mae": (mean - truth).abs().mean(),
-            "sample_boundary_fraction": ((samples == 0.0) | (samples == 1.0)).float().mean(),
-        }
+    def _metric_mean(self, values):
+        return torch.tensor(values, dtype=torch.float32, device=self.device).mean()
 
     def configure_optimizers(self):
+        settings = self.hparams["training_cfg"]
         return torch.optim.AdamW(
-            (parameter for parameter in self.parameters() if parameter.requires_grad),
-            lr=self.learning_rate, weight_decay=self.weight_decay,
+            (p for p in self.parameters() if p.requires_grad), lr=float(settings.get("lr", 1e-4)),
+            weight_decay=float(settings.get("weight_decay", 1e-4)),
         )
 
-    def _sampling_conditioning(
-        self,
-        task: Mapping[str, Any],
-        context_indices: torch.Tensor,
-        target_indices: torch.Tensor,
-    ):
-        x = self._encode_task_x(task)
-        y = task["y"]
-        context_indices = context_indices.to(y.device)
-        target_indices = target_indices.to(y.device)
-        context = None
-        if context_indices.numel() > 0:
-            context = self.context_encoder(
-                x[context_indices].unsqueeze(0),
-                self._to_diffusion_y(y[context_indices]).unsqueeze(0),
+    @torch.no_grad()
+    def predict_task_mean(self, task, context_indices, target_indices, *, finetune: bool = False,
+                          finetune_steps: int = 100, finetune_lr: float = 1e-3):
+        return self._sampling_conditioning(
+            task, context_indices, target_indices, finetune=finetune,
+            finetune_steps=finetune_steps, finetune_lr=finetune_lr,
+        )[2][0, :, 0]
+
+    @torch.no_grad()
+    def sample_task(self, task, context_indices, target_indices, num_samples: int,
+                    sampling_steps: int | None = None, eta: float | None = None,
+                    sample_batch_size: int | None = None, *, finetune: bool = False,
+                    finetune_steps: int = 100, finetune_lr: float = 1e-3,
+                    return_base_mean: bool = False):
+        """Sample yields, optionally adapting a local output head once on Y_C.
+
+        return_base_mean also returns the exact mean used by the denoiser so
+        diagnostics never need a second adaptation or a different prediction.
+        """
+        if self.training_stage == "mean":
+            raise ValueError("A mean-stage checkpoint has no trained diffusion; train residual or joint first")
+        if num_samples < 1 or (sample_batch_size is not None and sample_batch_size < 1):
+            raise ValueError("Sample counts must be positive")
+        # Adapt at most once per context set, before the sample chunks/time steps.
+        x_target, context, mean = self._sampling_conditioning(
+            task, context_indices, target_indices, finetune=finetune,
+            finetune_steps=finetune_steps, finetune_lr=finetune_lr,
+        )
+        sampling_steps = int(self.hparams["diffusion_cfg"].get("sampling_steps", self.diffusion.steps)) if sampling_steps is None else sampling_steps
+        eta = float(self.hparams["diffusion_cfg"].get("ddim_eta", 0.0)) if eta is None else eta
+        batch_size = sample_batch_size or num_samples
+        samples = []
+        for start in range(0, num_samples, batch_size):
+            size = min(batch_size, num_samples - start)
+            target_batch = x_target.expand(size, -1, -1)
+            mean_batch = mean.expand(size, -1, -1)
+            context_batch = context.expand(size, -1, -1) if context is not None else None
+            def denoise(residual, time):
+                return self.denoiser(residual, target_batch, time, context_batch, mean_batch)
+            residual = self.diffusion.sample(
+                denoise, (size, len(target_indices), 1), x_target.device, sampling_steps, eta,
             )
-
-        if self.inpaint_context and self.include_context_in_target:
-            # Avoid duplicate tokens if callers already include context in targets.
-            extra_context = context_indices[~torch.isin(context_indices, target_indices)]
-            diffusion_indices = torch.cat([extra_context, target_indices])
-            context_count = len(extra_context)
-        else:
-            diffusion_indices = target_indices
-            context_count = 0
-        x_target = x[diffusion_indices].unsqueeze(0)
-        # One base prediction is shared by every joint residual draw.
-        base_mean = self._predict_mean(
-            x_target, context, x[context_indices].unsqueeze(0),
-            self._to_diffusion_y(y[context_indices]).unsqueeze(0),
-        )
-        return x_target, context, base_mean, diffusion_indices, context_count
-
-    @torch.no_grad()
-    def predict_task_mean(
-        self, task: Mapping[str, Any], context_indices: torch.Tensor, target_indices: torch.Tensor,
-    ) -> torch.Tensor:
-        """Base predictor diagnostic, with the same attention set as generation."""
-        _, _, base_mean, _, context_count = self._sampling_conditioning(task, context_indices, target_indices)
-        return self._from_diffusion_y(base_mean)[0, context_count:, 0].clamp(0.0, 1.0)
-
-    @torch.no_grad()
-    def sample_task(
-        self,
-        task: Mapping[str, Any],
-        context_indices: torch.Tensor,
-        target_indices: torch.Tensor,
-        num_samples: int,
-        sampling_steps: int,
-        eta: float = 1.0,
-    ) -> torch.Tensor:
-        """Draw complete, joint target yield functions with shape [S, N_target]."""
-        if num_samples < 1:
-            raise ValueError("num_samples must be positive")
-        y = task["y"]
-        context_indices = context_indices.to(y.device)
-        x_target, context, base_mean, diffusion_indices, context_count = self._sampling_conditioning(
-            task, context_indices, target_indices,
-        )
-
-        known_residual = None
-        known_mask = None
-        if self.inpaint_context and self.include_context_in_target:
-            observed = torch.isin(diffusion_indices, context_indices)
-            known_residual = torch.zeros_like(base_mean)
-            # Read observed yields only. Target labels never condition generation.
-            known_residual[:, observed] = (
-                self._to_diffusion_y(y[diffusion_indices[observed]]).unsqueeze(0)
-                - base_mean[:, observed]
-            ) / self.residual_scale
-            known_residual = known_residual.expand(num_samples, -1, -1)
-            known_mask = observed.reshape(1, -1, 1).expand_as(known_residual)
-
-        x_target = x_target.expand(num_samples, -1, -1)
-        base_mean = base_mean.expand(num_samples, -1, -1)
-        if context is not None:
-            context = context.expand(num_samples, -1, -1)
-
-        def denoise(noisy_residual: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
-            return self.denoiser(noisy_residual, x_target, timestep, context, base_mean)
-
-        samples = self.diffusion.sample(
-            denoise_fn=denoise,
-            # Inpainting includes observed context points in target self-attention.
-            # This matches the train-time set structure and clamps their diffusion path.
-            shape=(num_samples, len(diffusion_indices), 1),
-            device=y.device,
-            sampling_steps=sampling_steps,
-            eta=eta,
-            known_y0=known_residual,
-            known_mask=known_mask,
-        )
-
-        samples = self._from_diffusion_y(base_mean + self.residual_scale * samples)[:, context_count:]
-        return samples.clamp(0.0, 1.0).squeeze(-1)
+            if not torch.isfinite(residual).all() or not torch.isfinite(mean_batch).all():
+                raise FloatingPointError("Non-finite residual or mean before yield reconstruction")
+            # Physical yield bounds apply to the reconstructed samples only.
+            samples.append((mean_batch + residual).clamp(0, 1)[..., 0])
+        result = torch.cat(samples, dim=0)
+        return (result, mean[0, :, 0]) if return_base_mean else result

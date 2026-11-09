@@ -1,2 +1,1 @@
-"""PyTorch baseline for set-conditioned Neural Diffusion Processes."""
-
+"""Conditional Residual Diffusion Neural Process (R-DNP)."""

@@ -183,7 +183,7 @@ def precompute_rxnfp(config: Mapping[str, Any], overwrite: bool = False) -> Dict
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare or reuse split-specific RXNFP caches")
-    parser.add_argument("--config", default="configs/demo.yaml")
+    parser.add_argument("--config", default="configs/rdnp.yaml")
     parser.add_argument("--overwrite", action="store_true", help="Recompute all fingerprints and split files")
     args = parser.parse_args()
     precompute_rxnfp(load_config(args.config), overwrite=args.overwrite)
