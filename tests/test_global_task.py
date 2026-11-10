@@ -233,7 +233,8 @@ class GlobalTaskTests(unittest.TestCase):
         trainer.save_checkpoint(checkpoint)
         config_file = self.root / 'config.yaml'
         config_file.write_text(yaml.safe_dump(self.config))
-        with patch('sys.argv', ['evaluate.py', '--config', str(config_file), '--checkpoint', str(checkpoint), '--cpu']), contextlib.redirect_stdout(io.StringIO()):
+        console = io.StringIO()
+        with patch('sys.argv', ['evaluate.py', '--config', str(config_file), '--checkpoint', str(checkpoint), '--cpu']), contextlib.redirect_stdout(console):
             evaluate.main()
         output = Path(self.config['paths']['output_dir'])
         predictions = pd.read_csv(output / 'predictions.csv')
@@ -244,9 +245,11 @@ class GlobalTaskTests(unittest.TestCase):
         self.assertEqual(metadata['checkpoint'], str(checkpoint.resolve()))
         self.assertFalse(metadata['finetune'])
         self.assertTrue(metadata['fixed_targets'])
-        self.assertAlmostEqual(metadata['average_r2'], metrics.r2.mean())
-        for _, row in metrics.iterrows():
-            group = predictions[(predictions.context_repeat == row.context_repeat)
+        self.assertAlmostEqual(metadata['average_r2'], summary.r2.mean())
+        self.assertIn('Task: ' + GLOBAL_TASK_ID, console.getvalue())
+        self.assertNotIn('Average R2 (all context levels)', console.getvalue())
+        for _, row in summary.iterrows():
+            group = predictions[(predictions.task_id == row.task_id)
                                 & (predictions.context_percentage == row.context_percentage)]
             error = group.prediction_mean - group.true_yield
             variance = np.maximum(group.prediction_std ** 2, 1e-4)
@@ -254,23 +257,54 @@ class GlobalTaskTests(unittest.TestCase):
             self.assertAlmostEqual(row.rmse, np.sqrt((error ** 2).mean()), places=6)
             self.assertAlmostEqual(row.gaussian_nll,
                                    (0.5 * (np.log(2 * np.pi * variance) + error ** 2 / variance)).mean(), places=3)
-        for _, row in summary.iterrows():
-            subset = metrics[metrics.context_percentage == row.context_percentage]
-            self.assertAlmostEqual(row.r2, subset.r2.mean())
-            self.assertAlmostEqual(row.rmse, subset.rmse.mean())
+            self.assertAlmostEqual(row.r2,
+                                   1 - np.sum(error ** 2) / np.sum((group.true_yield - group.true_yield.mean()) ** 2))
+            self.assertEqual(row.target_points, len(group))
         self.assertEqual(set(predictions.task_id), {GLOBAL_TASK_ID})
         self.assertEqual(set(metrics.context_percentage), {0, 50})
         self.assertEqual(len(metrics), 4)
         self.assertEqual(set(contexts.context_size), {3})
         test_rows = set(data.tasks['test'][0]['row_id'].tolist())
-        for repeat, frame in predictions.groupby('context_repeat'):
-            row_sets = [set(group.row_id) for _, group in frame.groupby('context_percentage')]
-            self.assertEqual(row_sets[0], row_sets[1])
-            self.assertEqual(len(row_sets[0]), 3)
+        repeat_targets = []
+        for repeat in range(2):
             observed = set(contexts.loc[contexts.context_repeat == repeat, 'row_id'])
-            self.assertTrue(row_sets[0].isdisjoint(observed))
-            self.assertEqual(row_sets[0] | observed, test_rows)
+            repeat_targets.append(test_rows - observed)
+        for _, frame in predictions.groupby('context_percentage'):
+            self.assertEqual(set(frame.row_id), set.union(*repeat_targets))
+            for _, row in frame.iterrows():
+                self.assertEqual(row.n_repeats, sum(row.row_id in targets for targets in repeat_targets))
         self.assertTrue((output / 'predicted_vs_true.png').exists())
+
+    def test_repeat_aggregation_aligns_rows_and_scores_averaged_predictions(self):
+        task = {'task_id': 'alpha', 'task_label': 'Alpha', 'row_id': torch.tensor([10, 11, 12, 13]),
+                'condition_labels': ['a', 'b', 'c', 'd']}
+        truth = np.array([0., 0.4, 0.6, 1.])
+        rows = [
+            {'context_percentage': 25., 'context_size': 1, 'target_indices': torch.tensor([0, 1, 2]),
+             'truth': truth[[0, 1, 2]], 'samples': np.array([[0., 0.1, 0.3], [0., 0.3, 0.5]]),
+             'base_mean': np.array([0., 0.2, 0.4])},
+            # Reverse the target order and change its membership between repeats.
+            {'context_percentage': 25., 'context_size': 1, 'target_indices': torch.tensor([3, 2, 1]),
+             'truth': truth[[3, 2, 1]], 'samples': np.array([[1., 0.7, 0.5], [1., 0.9, 0.7]]),
+             'base_mean': np.array([1., 0.8, 0.6])},
+        ]
+        predictions, summary = evaluate._aggregate_task_predictions(task, rows, .95, 1e-4)
+        frame = pd.DataFrame(predictions)
+        np.testing.assert_allclose(frame.prediction_mean, truth)
+        self.assertEqual(frame.n_repeats.tolist(), [1, 2, 2, 1])
+        self.assertAlmostEqual(summary[0]['r2'], 1.)
+        self.assertAlmostEqual(summary[0]['base_r2'], 1.)
+        self.assertEqual(summary[0]['target_points'], 4)
+        self.assertEqual(summary[0]['context_repeats'], 2)
+        pooled = np.array([.1, .3, .5, .7])
+        self.assertAlmostEqual(frame.prediction_std.iloc[1], pooled.std())
+        np.testing.assert_allclose(frame[['lower', 'upper']].iloc[1], np.quantile(pooled, [.025, .975]))
+        # A second task sharing row IDs must retain its own score and identity.
+        other_task = {**task, 'task_id': 'beta', 'task_label': 'Beta'}
+        other_rows = [{**row, 'samples': row['samples'] * .5} for row in rows]
+        _, other_summary = evaluate._aggregate_task_predictions(other_task, other_rows, .95, 1e-4)
+        self.assertEqual(other_summary[0]['task_id'], 'beta')
+        self.assertLess(other_summary[0]['r2'], summary[0]['r2'])
 
     def test_legacy_epsilon_checkpoint_transfer_preserves_mean_and_resets_head(self):
         data = self.build_data()

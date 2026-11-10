@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
-import json
 import os
 from pathlib import Path
 from shlex import quote
@@ -20,65 +18,6 @@ from src.artifacts import EVALUATION_NAMES, training_names, versioned_name
 from src.model import NeuralDiffusionProcess
 from src.utils import lightning_imports, load_config
 
-pl, _, _ = lightning_imports()
-
-
-class FlatCSVLogger(pl.loggers.Logger):
-    """Write the local training curve directly into the output directory."""
-    def __init__(self, directory: Path, version: str):
-        super().__init__()
-        self.directory, self.tag = directory, version
-        self.path = directory / versioned_name("training_curves.csv", version)
-        self.pending, self.fields = [], []
-        if self.path.exists():
-            with self.path.open(newline="") as handle:
-                self.fields = next(csv.reader(handle), [])
-
-    @property
-    def name(self):
-        return "rdnp"
-
-    @property
-    def version(self):
-        return self.tag
-
-    @property
-    def save_dir(self):
-        return str(self.directory)
-
-    @property
-    def log_dir(self):
-        return str(self.directory)
-
-    def log_hyperparams(self, params):
-        pass  # The versioned config.yaml already records the run settings.
-
-    def log_metrics(self, metrics, step=None):
-        self.pending.append({"step": step, **{key: value.item() if isinstance(value, torch.Tensor) else value
-                                              for key, value in metrics.items()}})
-
-    def save(self):
-        if not self.pending:
-            return
-        fields = list(dict.fromkeys(self.fields + [key for row in self.pending for key in row]))
-        rewrite = fields != self.fields and self.path.exists()
-        previous = []
-        if rewrite:
-            with self.path.open(newline="") as handle:
-                previous = list(csv.DictReader(handle))
-        self.directory.mkdir(parents=True, exist_ok=True)
-        header = rewrite or not self.path.exists()
-        with self.path.open("w" if rewrite else "a", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            if header:
-                writer.writeheader()
-            writer.writerows(previous + self.pending)
-        self.fields, self.pending = fields, []
-
-    def finalize(self, status):
-        self.save()
-
-
 def _save_run_config(config: Dict[str, Any], checkpoint_dir: Path, checkpoint: Path | None = None) -> None:
     selected = checkpoint is not None
     version = config["paths"].get("run_version", "")
@@ -95,14 +34,12 @@ def _save_run_config(config: Dict[str, Any], checkpoint_dir: Path, checkpoint: P
 
 def _build_loggers(
     config: Dict[str, Any],
-    checkpoint_dir: Path,
     lightning_loggers: Any,
 ) -> tuple[Any, bool, str]:
-    """Local CSV logs, with optional W&B logging."""
-    local_logger = FlatCSVLogger(Path(config["paths"]["output_dir"]), config["paths"].get("run_version", ""))
+    """Optional W&B logging, without local training log files."""
     wandb_cfg = config.get("logging", {}).get("wandb", {})
     if not wandb_cfg.get("enabled", False) or wandb_cfg.get("mode") == "disabled":
-        return [local_logger], False, "disabled"
+        return False, False, "disabled"
     run_name = str(wandb_cfg.get("name", "test"))
     mode = str(wandb_cfg.get("mode", "online"))
     os.environ["WANDB_MODE"] = mode
@@ -123,7 +60,7 @@ def _build_loggers(
         config=config,
     )
 
-    return [local_logger, wandb_logger], True, mode
+    return [wandb_logger], True, mode
 
 
 def _run_paths(config: Dict[str, Any], args: argparse.Namespace) -> tuple[Path, Path, str]:
@@ -138,9 +75,8 @@ def _run_paths(config: Dict[str, Any], args: argparse.Namespace) -> tuple[Path, 
         names = training_names(tag)
         weights = [names["best.ckpt"], names["last.ckpt"], versioned_name("config.yaml", tag),
                    versioned_name("best.yaml", tag)]
-        logs = [name for key, name in names.items() if not key.endswith(".ckpt")]
         return any((checkpoints / name).exists() for name in weights) or any(
-            (outputs / name).exists() for name in logs + [versioned_name(n, tag) for n in EVALUATION_NAMES]
+            (outputs / versioned_name(name, tag)).exists() for name in EVALUATION_NAMES
         )
 
     if args.resume:
@@ -213,6 +149,8 @@ def main() -> None:
         continuous_dim=data.continuous_dim, rxnfp_dim=int(config["rxnfp"]["embedding_dim"]),
         context_ratios=[p / 100 for p in context_percentages(config)],
         min_context=int(config["data"].get("min_context", 1)) if config["data"].get("use_context", True) else 0,
+        evaluation_cfg={key: config["evaluation"][key] for key in ("finetune", "finetune_steps", "finetune_lr")
+                        if key in config["evaluation"]},
     )
     last_path = checkpoints / versioned_name("last.ckpt", version)
     source_path = str(last_path) if args.resume else args.init_checkpoint
@@ -258,20 +196,26 @@ def main() -> None:
         monitor="val/r2", mode="max", save_top_k=1, save_last=True,
     )
     checkpoint.CHECKPOINT_NAME_LAST = last_path.stem
-    logger, wandb_enabled, _ = _build_loggers(config, checkpoints, loggers)
+    logger, wandb_enabled, _ = _build_loggers(config, loggers)
+    training_callbacks = [checkpoint]
+    if wandb_enabled:
+        training_callbacks.append(callbacks.LearningRateMonitor(logging_interval="epoch"))
+    training_callbacks.append(
+        callbacks.EarlyStopping(monitor="val/r2", mode="max", patience=int(training.get("patience", 50)))
+    )
     trainer = pl.Trainer(
         default_root_dir=str(checkpoints), accelerator=training.get("accelerator", "auto"),
         devices=training.get("devices", 1), precision=training.get("precision", "32-true"),
         max_epochs=max_epochs, check_val_every_n_epoch=every,
         gradient_clip_val=float(training.get("gradient_clip_val", 1.0)),
         log_every_n_steps=int(training.get("log_every_n_steps", 1)),
-        callbacks=[checkpoint, callbacks.LearningRateMonitor(logging_interval="epoch"),
-                   callbacks.EarlyStopping(monitor="val/r2", mode="max", patience=int(training.get("patience", 50)))],
+        callbacks=training_callbacks,
         logger=logger, fast_dev_run=args.fast_dev_run,
     )
     print(f"CUDA_VISIBLE_DEVICES={CUDA_VISIBLE_DEVICES!r}; W&B enabled={wandb_enabled}")
     print("Data:", data.summary())
     print(f"Stage={model.training_stage}; validation contexts={model.validation_context_percentages}")
+    print(f"Validation uses the evaluation context adaptation settings: {dict(model.hparams['evaluation_cfg'])}")
     print(f"Diffusion head={model.diffusion.prediction_type}; objective=epsilon MSE; "
           f"context_y_scale={model.context_encoder.y_scale}; task_shift_std={model.task_shift_std}")
     print("Select best by val/r2 (maximize), with equal task/context/repeat weights, including 0%")
@@ -283,13 +227,7 @@ def main() -> None:
         # Explicitly save the final state even when the last validation did not improve.
         trainer.save_checkpoint(str(last_path))
         _save_run_config(config, checkpoints, Path(checkpoint.best_model_path))
-        names = training_names(version)
-        result = {"stage": model.training_stage, "checkpoint": checkpoint.best_model_path,
-                  "last_checkpoint": str(last_path), "best_validation_r2": float(checkpoint.best_model_score),
-                  "validation_context_percentages": model.validation_context_percentages,
-                  "selection": "macro mean over tasks, context levels and repeats, including zero context"}
-        (output / names["result.json"]).write_text(json.dumps(result, indent=2))
-        print(f"Best checkpoint: {checkpoint.best_model_path}; val/r2={result['best_validation_r2']:.6f}")
+        print(f"Best checkpoint: {checkpoint.best_model_path}; val/r2={float(checkpoint.best_model_score):.6f}")
         print(f"Last checkpoint: {last_path}")
         print(f"Evaluate: python evaluate.py --config {quote(str(checkpoints / versioned_name('config.yaml', version)))}")
 

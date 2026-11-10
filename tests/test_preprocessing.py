@@ -214,6 +214,8 @@ class PreprocessingTests(unittest.TestCase):
         with patch("sys.argv", ["evaluate.py", "--config", str(path), "--cpu"]), contextlib.redirect_stdout(io.StringIO()):
             evaluate.main()
         output = self.root / "outputs/buchwald_hartwig_ahneman/random"
+        self.assertFalse(list(output.glob('training_curves*.csv')))
+        self.assertFalse(list(output.glob('training_result*.json')))
         self.assertTrue((output / "metrics_summary.csv").exists())
         self.assertTrue((output / "predicted_vs_true.png").exists())
         self.assertTrue(all(f.is_file() for f in output.iterdir()))
@@ -222,6 +224,48 @@ class PreprocessingTests(unittest.TestCase):
         self.assertTrue(metadata['finetune'])
         self.assertEqual(metadata['finetune_steps'], 3)
         self.assertEqual(metadata['finetune_lr'], 0.002)
+
+    def test_mean_checkpoint_evaluates_without_diffusion(self):
+        self.config["data"].update(split_method="substrate", split_ratios=[0.5, 0.2, 0.3])
+        self.config["evaluation"]["repeats"] = 2
+        self.config["training"].update(stage="mean", validation_context_percentages=[0, 25])
+        path = self.root / "config.yaml"
+        path.write_text(yaml.safe_dump(self.config))
+        with patch("src.rxnfp_features._generate_embeddings", side_effect=self.vectors), patch(
+            "sys.argv", ["train.py", "--config", str(path), "--cpu", "--no-wandb"],
+        ), contextlib.redirect_stdout(io.StringIO()):
+            train.main()
+        resolved = resolve_dataset_config(self.config)
+        saved_config = yaml.safe_load((Path(resolved["paths"]["checkpoint_dir"]) / "config.yaml").read_text())
+        output = Path(resolved["paths"]["output_dir"])
+        for finetune in (False, True):
+            with self.subTest(finetune=finetune):
+                saved_config["evaluation"].update(finetune=finetune, finetune_steps=3)
+                path.write_text(yaml.safe_dump(saved_config))
+                with patch("src.model.NeuralDiffusionProcess.sample_task", side_effect=AssertionError("must skip diffusion")), patch(
+                    "sys.argv", ["evaluate.py", "--config", str(path), "--cpu"],
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    evaluate.main()
+                metadata = json.loads((output / "evaluation_metadata.json").read_text())
+                self.assertEqual(metadata["training_stage"], "mean")
+                self.assertEqual(metadata["prediction_mode"], "mean_only")
+                self.assertFalse(metadata["predictive_uncertainty"])
+                self.assertEqual(metadata["finetune"], finetune)
+                self.assertEqual(metadata["num_samples"], 1)
+                self.assertEqual(metadata["sampling_steps"], 0)
+                scores = pd.read_csv(output / "metrics_by_task_context.csv")
+                self.assertTrue(np.isfinite(scores[["r2", "mae", "rmse"]]).all().all())
+                self.assertTrue((scores.context_size > 0).any())
+                np.testing.assert_array_equal(scores.r2, scores.base_r2)
+                predictions = pd.read_csv(output / "predictions.csv")
+                np.testing.assert_array_equal(predictions.prediction_mean, predictions.base_prediction_mean)
+                self.assertTrue((predictions.prediction_std >= 0).all())
+                self.assertTrue((predictions.n_repeats.between(1, 2)).all())
+                summary = pd.read_csv(output / "metrics_summary.csv")
+                self.assertEqual(summary.task_id.nunique(), 2)
+                self.assertEqual(len(summary), 4)
+                self.assertFalse(summary.duplicated(["task_id", "context_percentage"]).any())
+                self.assertTrue((output / "predicted_vs_true.png").exists())
 
     def test_last_checkpoint_contains_final_weights_when_validation_worsens(self):
         self.config["training"].update(max_epochs=2, check_val_every_n_epoch=1)

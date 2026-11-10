@@ -4,11 +4,11 @@ logging:
   wandb:
     enabled: false
     project: RDNP
-    name: suzuki_miyaura_perera.substrate
+    name: buchwald_hartwig_rinehart.substrate
     mode: online
 
 data:
-  dataset: suzuki_miyaura_perera
+  dataset: buchwald_hartwig_rinehart
   split_method: substrate
   split_ratios: [0.7, 0.15, 0.15]
   min_task_size: 10
@@ -68,9 +68,9 @@ training:
   log_every_n_steps: 1
   mean_loss_weight: 10.0
   diffusion_loss_weight: 1.0
-  # Training-only task perturbation makes Y_C informative beyond the task ID.
-  # Applied equally to context/target; disabled for K=0 and frozen residual stage.
-  task_shift_std: 0.15
+  # Keep the measured task responses unchanged. A 0.15 shift hurt validation
+  # relative to no shift in the Perera substrate comparison.
+  task_shift_std: 0.0
   validation_context_percentages: [0, 1.25, 2.5, 5, 10, 20]
   validation_draws: 3
   validation_samples: 8

@@ -405,6 +405,38 @@ class ResidualDiffusionTests(unittest.TestCase):
         self.assertEqual(result.shape, (1,))
         self.assertTrue(torch.isfinite(result).all())
 
+    def test_mean_evaluation_bounds_predictions_without_sampling_diffusion(self):
+        model = self.model(stage='mean').eval()
+
+        def unbounded_mean(task, context, targets, **kwargs):
+            return torch.linspace(-0.2, 1.2, len(targets))
+
+        with patch.object(model, 'predict_task_mean', side_effect=unbounded_mean), patch.object(
+            model, 'sample_task', side_effect=AssertionError('mean evaluation must skip diffusion'),
+        ):
+            rows = evaluate_task(model, self.task, [0, 10], repeats=1, num_samples=1,
+                                 sampling_steps=0, eta=0, seed=42, mean_only=True)
+        for row in rows:
+            self.assertGreaterEqual(row['samples'].min(), 0)
+            self.assertLessEqual(row['samples'].max(), 1)
+            np.testing.assert_array_equal(row['samples'][0], row['base_mean'])
+            self.assertEqual(row['r2'], row['base_r2'])
+
+    def test_validation_uses_configured_context_adaptation_inside_inference_mode(self):
+        model = self.model(stage='mean').eval()
+        model.hparams['evaluation_cfg'].update(finetune=True, finetune_steps=3, finetune_lr=0.002)
+        expected = evaluate_task(model, self.task, model.validation_context_percentages,
+                                 repeats=model.validation_draws, num_samples=model.validation_samples,
+                                 sampling_steps=model.validation_sampling_steps, eta=0,
+                                 seed=model.validation_seed, mean_only=True,
+                                 finetune=True, finetune_steps=3, finetune_lr=0.002)
+        with patch.object(model, '_adapt_conditioning', wraps=model._adapt_conditioning) as adapt, patch.object(model, 'log'):
+            with torch.inference_mode():
+                actual = model.validation_step([self.task], 0)
+        self.assertAlmostEqual(float(actual), np.mean([row['r2'] for row in expected]), places=5)
+        self.assertEqual(adapt.call_count, sum(row['context_size'] > 0 for row in expected))
+        self.assertTrue(all(call.kwargs['steps'] == 3 and call.kwargs['lr'] == 0.002 for call in adapt.call_args_list))
+
     def test_invalid_sampling_finetune_settings_are_rejected(self):
         model = self.model().eval()
         for settings in ({'finetune': 'false'}, {'finetune': True, 'finetune_steps': 0},

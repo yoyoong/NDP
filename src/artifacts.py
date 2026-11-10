@@ -9,7 +9,6 @@ def versioned_name(name: str, version: str = "") -> str:
 
 TRAINING_NAMES = {
     "best.ckpt": "best.ckpt", "last.ckpt": "last.ckpt",
-    "curves.csv": "training_curves.csv", "result.json": "training_result.json",
 }
 EVALUATION_NAMES = (
     "evaluation_metadata.json", "contexts.csv", "predictions.csv", "metrics_by_task_context.csv",

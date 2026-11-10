@@ -19,10 +19,28 @@ def regression_metrics(
         raise ValueError(f"Expected samples [S, {len(truth)}], got {samples.shape}")
     mean = samples.mean(axis=0)
     std = samples.std(axis=0, ddof=0)
-    variance = np.maximum(std**2, variance_floor)
     alpha = (1.0 - interval_level) / 2.0
     lower = np.quantile(samples, alpha, axis=0)
     upper = np.quantile(samples, 1.0 - alpha, axis=0)
+    return regression_metrics_from_summary(truth, mean, std, lower, upper, variance_floor)
+
+
+def regression_metrics_from_summary(
+    truth: np.ndarray,
+    mean: np.ndarray,
+    std: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    variance_floor: float = 1e-4,
+) -> Dict[str, float]:
+    """Score per-target distributions, including mixtures with unequal draw counts."""
+    truth, mean, std, lower, upper = (
+        np.asarray(values, dtype=np.float64).reshape(-1)
+        for values in (truth, mean, std, lower, upper)
+    )
+    if any(values.shape != truth.shape for values in (mean, std, lower, upper)):
+        raise ValueError("Prediction summaries must have one value per target")
+    variance = np.maximum(std**2, variance_floor)
     nll = 0.5 * (np.log(2.0 * np.pi * variance) + (truth - mean) ** 2 / variance)
     return {
         "mae": float(mean_absolute_error(truth, mean)),

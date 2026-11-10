@@ -72,11 +72,13 @@ class NeuralDiffusionProcess(pl.LightningModule):
     def __init__(self, model_cfg: Mapping[str, Any], diffusion_cfg: Mapping[str, Any],
                  training_cfg: Mapping[str, Any], vocab_sizes: Mapping[str, int],
                  categorical_names: Sequence[str], continuous_dim: int, rxnfp_dim: int,
-                 context_ratios: Sequence[float], min_context: int = 1):
+                 context_ratios: Sequence[float], min_context: int = 1,
+                 evaluation_cfg: Mapping[str, Any] | None = None):
         super().__init__()
         model_cfg, diffusion_cfg, training_cfg = dict(model_cfg), dict(diffusion_cfg), dict(training_cfg)
         vocab_sizes, categorical_names = dict(vocab_sizes), list(categorical_names)
         context_ratios = list(context_ratios)
+        evaluation_cfg = dict(evaluation_cfg or {})
         self.save_hyperparameters()
         self.condition_encoder = ConditionEncoder(
             rxnfp_dim, categorical_names, vocab_sizes, model_cfg["condition_embedding_dims"], continuous_dim,
@@ -269,11 +271,15 @@ class NeuralDiffusionProcess(pl.LightningModule):
 
     def validation_step(self, batch, batch_idx):
         # Equal weight for each task, repeat and context percentage, including K=0.
+        evaluation = self.hparams["evaluation_cfg"]
         rows = [row for task in batch for row in evaluate_task(
             self, task, self.validation_context_percentages, repeats=self.validation_draws,
             num_samples=self.validation_samples, sampling_steps=self.validation_sampling_steps,
             eta=float(self.hparams["diffusion_cfg"].get("ddim_eta", 0.0)), seed=self.validation_seed,
             mean_only=self.training_stage == "mean",
+            finetune=evaluation.get("finetune", False),
+            finetune_steps=evaluation.get("finetune_steps", 100),
+            finetune_lr=evaluation.get("finetune_lr", 1e-3),
         )]
         r2 = self._metric_mean([row["r2"] for row in rows])
         self.log("val/r2", r2, on_step=False, on_epoch=True, prog_bar=True, batch_size=len(batch), sync_dist=True)

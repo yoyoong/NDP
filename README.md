@@ -38,7 +38,7 @@ Denoiser 输入 `Delta_t, t, X_T, H_C, stopgrad(mu_T)`，保留 Target Self-Atte
 
 没有残差缩放、产率居中、残差适配器、kernel ridge、先验辅助损失、Context inpainting、样本重居中或模型混合。输出头适应仅在采样时按 `finetune` 开关执行，临时复制现有输出头，没有增加持久网络层或参数。训练没有输出头适应内循环或指导损失；已有简化架构 checkpoint 的权重仍可加载，保存配置中的旧指导参数会被忽略。
 
-`model.context_y_scale: 64` 只放大 Context Encoder 输入的产率通道，使一个标量标签能与数百个 X 特征竞争；不改变产率、残差和损失的单位。`training.task_shift_std: 0.15` 在有 Context 的 mean/joint 训练 episode 中为同一任务全部产率加同一个随机偏移并限制到物理边界，Context 和 Target 始终使用一致标签。这使相同 RXNFP 对应多种响应，减少仅凭任务指纹记住训练函数的捷径。零 Context、冻结的 residual 阶段及验证/测试均不施加偏移。训练集只有 11 个底物任务时，这项训练正则化有实际作用，但它不保证最终 R² 超过原模型。
+`model.context_y_scale: 64` 只放大 Context Encoder 输入的产率通道，使一个标量标签能与数百个 X 特征竞争；不改变产率、残差和损失的单位。`training.task_shift_std` 默认设为 `0.0`，保持实测产率不变。设为正数时，有 Context 的 mean/joint 训练 episode 会为同一任务全部产率加同一个随机偏移并限制到物理边界，Context 和 Target 始终使用一致标签；零 Context、冻结的 residual 阶段及验证/测试均不施加偏移。此增强会改变任务响应分布，不能仅凭“鼓励使用 Context”就认为它必然有益。Perera substrate 的对照中，关闭原有 `0.15` 偏移并按实际 fine-tune 方式选择 checkpoint 后，验证平均 R² 优于原模型。
 
 ## 训练
 
@@ -91,7 +91,7 @@ python train.py --config configs/rdnp.yaml --stage residual --run-name repair-re
   --max-epochs 500 --gpu 0
 ```
 
-也可使用原命令 `--stage joint` 同时训练两项损失。`evaluation.finetune` 控制离线评估采样；训练及 checkpoint 选择的验证流程保持原有不做输出头适应的行为。
+也可使用原命令 `--stage joint` 同时训练两项损失。新训练直接复用 `evaluation.finetune/finetune_steps/finetune_lr` 执行验证并选择 checkpoint，避免用未适应的验证分数选择部署时需要适应的模型。临时输出头只用于验证预测，不参与训练梯度或更新全局参数；没有这些设置的旧 checkpoint 保持原有验证行为。修改验证适应设置后应开始新运行，避免将历史验证分数与新的口径混用。
 
 开始新训练默认保留已有文件，并自动使用 `-v1`、`-v2` 等文件名后缀。`--run-name` 指定后缀且禁止覆盖已有同名运行。恢复训练使用对应运行保存的配置和 `last` checkpoint：
 
@@ -163,17 +163,23 @@ python evaluate.py --config checkpoints/suzuki_miyaura_perera/substrate/config.y
 python evaluate.py --config checkpoints/suzuki_miyaura_perera/substrate/config-repair-residual.yaml --gpu 0
 ```
 
-也可通过 `--checkpoint`、`--output-dir`、`--num-samples`、`--sampling-steps` 覆盖对应评估参数。评估入口只接受训练过扩散的 `joint/residual` checkpoint。
+也可通过 `--checkpoint`、`--output-dir`、`--num-samples`、`--sampling-steps` 覆盖对应评估参数。评估入口自动识别 checkpoint 的训练阶段：`joint/residual` 评价完整生成结果；`mean` 直接评价均值预测器，不调用未训练的扩散模型，同样支持 `evaluation.finetune`。例如：
+
+```bash
+python evaluate.py --config checkpoints/suzuki_miyaura_perera/substrate/config-repair-mean.yaml --gpu 0
+```
+
+mean 阶段仍生成 CSV、图片和 metadata，`R2 = base_R2`，最终点预测统一限制在 `[0,1]`，不裁剪训练中的均值或扩散残差。每组 Context 只有一次确定性预测，`num_samples` 和 `sampling_steps` 不生效；metadata 记录实际 `num_samples: 1`、`sampling_steps: 0` 和 `prediction_mode: mean_only`。单次 Context 的方差为零；离线汇总多个 Context 重复后，标准差和区间反映 Context 选择造成的预测差异，不能作为学到的扩散不确定性。评估输出仍直接覆盖同名文件。
 
 验证与评估共用 `src/evaluation.py`，使用 checkpoint 保存的 `validation_context_percentages`。当前配置保留你加入的 20%：`[0, 1.25, 2.5, 5, 10, 20]`：
 
 1. 每个任务、每次重复先固定一个随机排列，各档 Context 使用嵌套前缀。`K=round(N*p/100)`，正比例至少 `min_context` 个点，0% 始终为零。
 2. 各档均评价最大 Context 集合之外的同一批 Target，保证未知点集合可比；每次重复保留自己的条件预测分布。实际部署可查询任何未观测条件，不受这套评分划分限制。
-3. 每个任务、每档比例、每次重复分别计算 R²，再等权平均。**0% 和 1.25% 均纳入均值**；不把任务混合后计算 pooled R²，不把重复预测平均成点预测再评分。
+3. 训练验证每个任务、每档比例、每次重复分别计算 R²，再等权平均，**0% 和 1.25% 均纳入验证均值**。离线评估按任务、Context 比例和 `row_id` 对齐，将同一条件在可用重复中的预测取平均，再计算该任务/比例的 MAE、RMSE、R² 和基础均值指标；任务间分别汇总。Target 在某次重复中不存在时，不补零，也不纳入该点的重复计数。
 4. checkpoint 固定按 `val/r2` 最大化选取，EarlyStopping 也监控该指标。`patience` 是验证检查次数。
 5. mean 阶段验证基础均值，residual/joint 阶段验证完整生成结果。离线评估与验证的默认采样次数不同，因此分数会有 Monte Carlo 差异。
 
-MAE、RMSE、R²、样本标准差、经验预测区间、覆盖率、区间宽度和高斯近似 NLL 都使用同一批最终产率样本。NLL 的 `variance_floor` 只用于数值稳定，不改写样本方差或区间；不同 Context 重复不会混合成另一种预测分布。
+离线评估将每个条件在各可用 Context 重复下的最终产率样本合并成等权经验混合分布，其均值恰好是各次预测均值的平均。MAE、RMSE、R²、标准差、经验区间、覆盖率、区间宽度和高斯近似 NLL 均来自该混合分布。标准差同时包含单次采样变化和不同 Context 预测之间的变化；`variance_floor` 仅用于 NLL 数值稳定，不改写样本方差或区间。每个条件实际参与的重复数保存在 `predictions.csv` 的 `n_repeats` 中。
 
 同时报告 `base_r2/base_rmse` 作为基础均值诊断，以及 `sample_boundary_fraction`。这些诊断不会替换完整生成分布的 R² 或不确定性。若生成 R² 远低于 base R² 且样本大部分落在 0/1，应检查扩散，而不能仅根据 noise MSE 下降断言模型学好了。旧直接 epsilon 配置在末端约有 157 倍的噪声误差放大；原失败运行的详细检查见输出目录中的 `diagnosis_20261106.md`。
 
@@ -186,13 +192,12 @@ data/<dataset>/<split_method>/
 checkpoints/<dataset>/<split_method>/
     best.ckpt, last.ckpt, config.yaml, best.yaml
 outputs/<dataset>/<split_method>/
-    training_curves.csv, training_result.json
     evaluation_metadata.json, contexts.csv, predictions.csv
     metrics_by_task_context.csv, metrics_summary.csv
     predicted_vs_true.png, context_size_vs_error.png, uncertainty_vs_context_size.png
 ```
 
-多次训练的配置、权重和训练日志使用相同文件名后缀。评估生成的 CSV、PNG 和 JSON 使用固定文件名，每次评估直接覆盖输出目录中的同名文件，不随 checkpoint 添加版本后缀。`metrics_summary.csv` 每档指标是任务与重复的宏平均；`evaluation_metadata.json` 的 `average_r2` 是全部配置档位的平均 R²。保存的配置包含实际 checkpoint 和数据划分参数，复现实验时使用该配置。
+多次训练的配置和权重使用相同文件名后缀。训练指标在终端显示，可选通过 W&B 记录，不保存本地训练曲线 CSV 或训练摘要 JSON。评估生成的 CSV、PNG 和 JSON 使用固定文件名，每次评估直接覆盖输出目录中的同名文件，不随 checkpoint 添加版本后缀。`metrics_by_task_context.csv` 保留逐次指标，`predictions.csv` 保存按条件平均后的预测，`metrics_summary.csv` 每行对应一个任务和 Context 比例。终端按任务分别显示汇总，不打印全局 Average R2。metadata 的 `average_r2` 保留为各任务/比例汇总 R² 的宏平均，并记录新的聚合方法。保存的配置包含实际 checkpoint 和数据划分参数，复现实验时使用该配置。
 
 旧复杂分支的消融、诊断、试跑结果与对应 R-DNP 权重已清理；原始数据、数据缓存和其他数据集的原 NDP 结果保留。旧复杂架构 checkpoint 不兼容当前模型，需要重新训练。
 

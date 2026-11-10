@@ -71,7 +71,7 @@ def evaluate_task(model, task: Mapping[str, Any], percentages: Sequence[float], 
                     base_mean = model.predict_task_mean(
                         task, context_indices, target_indices, finetune=finetune,
                         finetune_steps=finetune_steps, finetune_lr=finetune_lr,
-                    )
+                    ).clamp(0, 1)
                     samples = base_mean.unsqueeze(0)
                 else:
                     samples, base_mean = model.sample_task(
