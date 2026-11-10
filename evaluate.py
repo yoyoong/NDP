@@ -149,7 +149,9 @@ def main() -> None:
     eta = float(model.hparams["diffusion_cfg"].get("ddim_eta", 0.0))
     if mean_only:
         num_samples, sampling_steps, eta = 1, 0, 0.0
-    percentages = model.validation_context_percentages
+    # The split's context policy also applies to older checkpoints that saved
+    # nonzero validation levels before random splits became context-free.
+    percentages = model.validation_context_percentages if config["data"]["use_context"] else [0.0]
     output = Path(args.output_dir or config["paths"]["output_dir"])
     print(f"R-DNP checkpoint={checkpoint.resolve()}; stage={model.training_stage}; finetune={finetune}")
     if mean_only:

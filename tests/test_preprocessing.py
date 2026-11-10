@@ -206,8 +206,7 @@ class PreprocessingTests(unittest.TestCase):
             self.assertEqual(generate.call_count, 1)
         self.assertNotEqual(checkpoints[0], checkpoints[1])
         self.assertEqual(yaml.safe_load(checkpoints[0].with_suffix(".yaml").read_text())["data"]["split_ratios"], [0.6, 0.2, 0.2])
-        # Inference settings come from the requested config, independently of
-        # the checkpoint's training configuration.
+        # Random overrides finetune, while preserving the other inference settings.
         evaluation_config = yaml.safe_load(checkpoints[1].with_suffix('.yaml').read_text())
         evaluation_config['evaluation'].update(finetune=True, finetune_steps=3, finetune_lr=0.002)
         path.write_text(yaml.safe_dump(evaluation_config))
@@ -221,7 +220,8 @@ class PreprocessingTests(unittest.TestCase):
         self.assertTrue(all(f.is_file() for f in output.iterdir()))
         metadata = json.loads((output / "evaluation_metadata.json").read_text())
         self.assertEqual(metadata["checkpoint"], str(checkpoints[1]))
-        self.assertTrue(metadata['finetune'])
+        self.assertIs(metadata['finetune'], False)
+        self.assertIs(metadata['resolved_config']['evaluation']['finetune'], False)
         self.assertEqual(metadata['finetune_steps'], 3)
         self.assertEqual(metadata['finetune_lr'], 0.002)
 

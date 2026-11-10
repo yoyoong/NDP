@@ -190,8 +190,8 @@ def _dataset_key(label: str) -> str:
 def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     """Expand a dataset label into paths, columns and condition metadata.
 
-    Explicit YAML values are retained as overrides, preserving compatibility with
-    custom datasets and old configuration files.
+    Explicit YAML values are retained as overrides, except that random splits
+    always disable context and fine-tuning in training, validation and evaluation.
     """
     resolved = copy.deepcopy(dict(config))
     data = resolved.setdefault("data", {})
@@ -240,9 +240,15 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         "pooled_task_evaluation",
         bool(spec.get("pooled_task_evaluation", False)),
     )
-    data.setdefault(
-        "use_context", split_method == "random" or bool(spec.get("use_context", True))
-    )
+    if split_method == "random":
+        data["use_context"] = False
+        resolved.setdefault("evaluation", {})["finetune"] = False
+    else:
+        data.setdefault("use_context", bool(spec.get("use_context", True)))
+    if not data["use_context"]:
+        data["context_percentages"] = [0.0]
+        data["min_context"] = 0
+        resolved.setdefault("training", {})["validation_context_percentages"] = [0.0]
     # task_axis used to be the public name for the grouping/splitting method.
     # Do not propagate it into newly saved configs, but accept it above so old
     # experiment YAML files continue to work.
@@ -312,7 +318,7 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
 
 def context_percentages(config: Mapping[str, Any], section: str = "data") -> List[float]:
     """Resolve the Context percentages sampled during episodic training."""
-    if not config["data"].get("use_context", True):
+    if config["data"].get("split_method") == "random" or not config["data"].get("use_context", True):
         return [0.0]
     values = config.get(section, {}).get("context_percentages", config["data"].get("context_percentages", []))
     percentages = [float(value) for value in values]

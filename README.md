@@ -48,7 +48,7 @@ Denoiser 输入 `Delta_t, t, X_T, H_C, stopgrad(mu_T)`，保留 Target Self-Atte
 python train.py --config configs/rdnp.yaml --stage joint --max-epochs 500 --gpu 0
 ```
 
-数据预处理自动执行并复用 RXNFP 缓存，无需单独运行预处理脚本。`suzuki_miyaura_perera` 按底物组成任务使用 `split_method: substrate`；`random` 按行划分，再把每个 split 组织成一个全局任务，评估含义不同。
+数据预处理自动执行并复用 RXNFP 缓存，无需单独运行预处理脚本。`suzuki_miyaura_perera` 按底物组成任务使用 `split_method: substrate`；`random` 按行划分，再把每个 split 组织成一个全局任务。`random` 的训练、验证和评估始终使用 K=0，忽略 `use_context: true`、`context_percentages`、`validation_context_percentages` 和 `min_context`；全部行作为 Target。只有按任务划分时才可使用 Context，并遵循 `use_context` 配置。
 
 训练伪代码：
 
@@ -113,7 +113,7 @@ evaluation:
   finetune_lr: 0.001
 ```
 
-当前示例配置已启用；设为 `false` 或省略该字段则保持不更新参数的推理。`finetune_steps` 控制临时输出头的 Adam 更新步数，`finetune_lr` 是其学习率，与 `training.lr` 独立。只需保留这三个采样配置。旧的 `config-v5.yaml` 等保存配置没有新字段时默认关闭，要修改实际使用的那份配置，或用新配置显式指定已有 checkpoint：
+`split_method: random` 时，配置解析始终强制 `evaluation.finetune: false`，无论配置或旧 checkpoint 是否启用；验证、评估日志和 metadata 均使用实际关闭后的设置。只有按任务划分时，`finetune: true` 才会启用适应，设为 `false` 或省略该字段则保持不更新参数的推理。`finetune_steps` 控制临时输出头的 Adam 更新步数，`finetune_lr` 是其学习率，与 `training.lr` 独立。只需保留这三个采样配置。旧的 `config-v5.yaml` 等保存配置没有新字段时默认关闭，要修改实际使用的那份配置，或用新配置显式指定已有 checkpoint：
 
 ```bash
 python evaluate.py --config configs/rdnp.yaml \
@@ -171,7 +171,7 @@ python evaluate.py --config checkpoints/suzuki_miyaura_perera/substrate/config-r
 
 mean 阶段仍生成 CSV、图片和 metadata，`R2 = base_R2`，最终点预测统一限制在 `[0,1]`，不裁剪训练中的均值或扩散残差。每组 Context 只有一次确定性预测，`num_samples` 和 `sampling_steps` 不生效；metadata 记录实际 `num_samples: 1`、`sampling_steps: 0` 和 `prediction_mode: mean_only`。单次 Context 的方差为零；离线汇总多个 Context 重复后，标准差和区间反映 Context 选择造成的预测差异，不能作为学到的扩散不确定性。评估输出仍直接覆盖同名文件。
 
-验证与评估共用 `src/evaluation.py`，使用 checkpoint 保存的 `validation_context_percentages`。当前配置保留你加入的 20%：`[0, 1.25, 2.5, 5, 10, 20]`：
+验证与评估共用 `src/evaluation.py`。`random` 始终仅使用 `[0]`，包括加载保存了非零 Context 比例的旧 checkpoint；不会抽取 Context 或进行基于 Context 的微调。按任务划分且启用 Context 时，使用 checkpoint 保存的 `validation_context_percentages`，例如 `[0, 1.25, 2.5, 5, 10, 20]`：
 
 1. 每个任务、每次重复先固定一个随机排列，各档 Context 使用嵌套前缀。`K=round(N*p/100)`，正比例至少 `min_context` 个点，0% 始终为零。
 2. 各档均评价最大 Context 集合之外的同一批 Target，保证未知点集合可比；每次重复保留自己的条件预测分布。实际部署可查询任何未观测条件，不受这套评分划分限制。

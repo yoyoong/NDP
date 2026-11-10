@@ -4,16 +4,17 @@ logging:
   wandb:
     enabled: false
     project: RDNP
-    name: buchwald_hartwig_rinehart.substrate
+    name: buchwald_hartwig_ahneman.random
     mode: online
 
 data:
-  dataset: buchwald_hartwig_rinehart
-  split_method: substrate
-  split_ratios: [0.7, 0.15, 0.15]
+  dataset: buchwald_hartwig_ahneman
+  split_method: random
+  split_ratios: [0.7, 0, 0.3]
   min_task_size: 10
+  # Context settings apply only to task splits; random always uses K=0.
   use_context: true
-  context_percentages: [0, 1.25, 2.5, 5, 10, 20]
+  context_percentages: [0] # [0, 1.25, 2.5, 5, 10, 20]
   min_context: 1
   task_batch_size: 1
   num_workers: 0
@@ -71,7 +72,7 @@ training:
   # Keep the measured task responses unchanged. A 0.15 shift hurt validation
   # relative to no shift in the Perera substrate comparison.
   task_shift_std: 0.0
-  validation_context_percentages: [0, 1.25, 2.5, 5, 10, 20]
+  validation_context_percentages: [0, 1.25, 2.5, 5, 10, 20] # [0, 1.25, 2.5, 5, 10, 20]
   validation_draws: 3
   validation_samples: 8
   validation_sampling_steps: 100
@@ -80,6 +81,7 @@ evaluation:
   cuda_visible_devices: "0"
   # Adapt a temporary output head once per Context set inside model.sample_task.
   # False (or omitted) preserves inference without parameter updates.
+  # random always overrides finetune to false.
   finetune: true
   finetune_steps: 100
   finetune_lr: 0.001

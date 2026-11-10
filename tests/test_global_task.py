@@ -20,6 +20,7 @@ from src.data import (
     GLOBAL_TASK_LABEL,
     SPLIT_NAMES,
     ReactionTaskDataModule,
+    context_percentages,
     create_data_split,
     infer_reaction_cores,
     inspect_data,
@@ -131,16 +132,19 @@ class GlobalTaskTests(unittest.TestCase):
         return data
 
     def build_model(self, data):
+        config = data.config
         return NeuralDiffusionProcess(
-            model_cfg=self.config["model"],
-            diffusion_cfg=self.config["diffusion"],
-            training_cfg=self.config["training"],
+            model_cfg=config["model"],
+            diffusion_cfg=config["diffusion"],
+            training_cfg=config["training"],
             vocab_sizes=data.vocab_sizes,
             categorical_names=["ligand"],
             continuous_dim=data.continuous_dim,
             rxnfp_dim=4,
-            context_ratios=[0.25],
-            min_context=0,
+            context_ratios=[p / 100 for p in context_percentages(config)],
+            min_context=config["data"]["min_context"],
+            evaluation_cfg={key: config["evaluation"][key] for key in ("finetune", "finetune_steps", "finetune_lr")
+                            if key in config["evaluation"]},
         )
 
     def test_random_pools_rows_and_preserves_aligned_features(self):
@@ -202,14 +206,65 @@ class GlobalTaskTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No tasks"):
             load_reaction_frame(self.config)
 
-    def test_reaxys_random_enables_context_by_default(self):
-        for method, expected in (("random", True), ("reaction", False)):
+    def test_reaxys_random_and_reaction_context_defaults(self):
+        for method, expected in (("random", False), ("reaction", False)):
             config = {"data": {"dataset": "reaxys", "split_method": method}}
             self.assertEqual(resolve_dataset_config(config)["data"]["use_context"], expected)
         config["data"].update(split_method="random", use_context=False)
         self.assertFalse(resolve_dataset_config(config)["data"]["use_context"])
 
+    def test_random_ignores_context_settings_even_if_enabled_or_missing(self):
+        for percentages in (None, [], [25, 50], ["ignored"]):
+            with self.subTest(percentages=percentages):
+                config = {
+                    "data": {"dataset": "ahneman", "split_method": "random",
+                             "use_context": True, "min_context": 3},
+                    "training": {},
+                }
+                if percentages is not None:
+                    config["data"]["context_percentages"] = percentages
+                    config["training"]["validation_context_percentages"] = percentages
+                resolved = resolve_dataset_config(config)
+                self.assertFalse(resolved["data"]["use_context"])
+                self.assertEqual(resolved["data"]["min_context"], 0)
+                self.assertEqual(resolved["data"]["context_percentages"], [0])
+                self.assertEqual(resolved["training"]["validation_context_percentages"], [0])
+                self.assertEqual(context_percentages(config), [0])
+                self.assertEqual(context_percentages(resolved), [0])
+
+    def test_random_disables_finetune_regardless_of_config(self):
+        for method in ("random", "substrate"):
+            for requested in (None, False, True):
+                with self.subTest(method=method, requested=requested):
+                    config = {"data": {"dataset": "ahneman", "split_method": method}}
+                    if requested is not None:
+                        config["evaluation"] = {"finetune": requested}
+                    resolved = resolve_dataset_config(config)
+                    self.assertIs(resolved["evaluation"].get("finetune", False),
+                                  False if method == "random" else bool(requested))
+
+    def test_random_training_and_validation_never_encode_context(self):
+        self.config["data"].update(use_context=True, min_context=3)
+        self.config["evaluation"]["finetune"] = True
+        data = self.build_data()
+        model = self.build_model(data)
+        task = data.tasks["train"][0]
+        context, target = model._draw_context_target(len(task["y"]), task["y"].device)
+        self.assertEqual(context.numel(), 0)
+        self.assertEqual(target.numel(), len(task["y"]))
+        self.assertEqual(model.validation_context_percentages, [0])
+        self.assertIs(model.hparams["evaluation_cfg"]["finetune"], False)
+        with patch.object(model.context_encoder, "forward", side_effect=AssertionError("must skip context")), patch.object(
+            model, "log",
+        ), patch("src.model.evaluate_task", wraps=evaluate.evaluate_task) as validation:
+            loss = model.training_task_loss(task)["loss"]
+            loss.backward()
+            self.assertTrue(torch.isfinite(model.validation_step(data.tasks["val"], 0)))
+        self.assertIs(validation.call_args.kwargs["finetune"], False)
+        self.assertTrue(all(p.grad is None for p in model.context_encoder.parameters()))
+
     def test_joint_loss_trains_context_encoder(self):
+        self.config["data"].update(split_method="substrate", min_task_size=1)
         data = self.build_data()
         model = self.build_model(data)
         output = model.training_task_loss(data.tasks['train'][0])
@@ -219,7 +274,7 @@ class GlobalTaskTests(unittest.TestCase):
             p.grad is not None and p.grad.abs().sum() > 0 for p in model.context_encoder.parameters()
         ))
 
-    def test_train_checkpoint_and_context_evaluation_use_same_distributions(self):
+    def test_random_evaluation_ignores_checkpoint_contexts_and_scores_all_rows(self):
         data = self.build_data()
         model = self.build_model(data)
         pl, _, _ = lightning_imports()
@@ -231,11 +286,24 @@ class GlobalTaskTests(unittest.TestCase):
         trainer.fit(model, datamodule=data)
         checkpoint = self.root / 'best.ckpt'
         trainer.save_checkpoint(checkpoint)
+        # Older checkpoints may still request nonzero validation contexts.
+        payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        payload["hyper_parameters"]["training_cfg"]["validation_context_percentages"] = [0, 50]
+        payload["hyper_parameters"]["evaluation_cfg"] = {"finetune": True}
+        torch.save(payload, checkpoint)
+        self.config["evaluation"].update(finetune=True, finetune_steps=3)
         config_file = self.root / 'config.yaml'
         config_file.write_text(yaml.safe_dump(self.config))
         console = io.StringIO()
-        with patch('sys.argv', ['evaluate.py', '--config', str(config_file), '--checkpoint', str(checkpoint), '--cpu']), contextlib.redirect_stdout(console):
+        with patch('sys.argv', ['evaluate.py', '--config', str(config_file), '--checkpoint', str(checkpoint), '--cpu']), patch(
+            "src.model.ContextEncoder.forward", side_effect=AssertionError("must skip context"),
+        ), patch(
+            "src.model.NeuralDiffusionProcess._adapt_conditioning", side_effect=AssertionError("must skip adaptation"),
+        ), patch(
+            "evaluate.evaluate_task", wraps=evaluate.evaluate_task,
+        ) as evaluation, contextlib.redirect_stdout(console):
             evaluate.main()
+        self.assertIs(evaluation.call_args.kwargs["finetune"], False)
         output = Path(self.config['paths']['output_dir'])
         predictions = pd.read_csv(output / 'predictions.csv')
         contexts = pd.read_csv(output / 'contexts.csv')
@@ -243,7 +311,12 @@ class GlobalTaskTests(unittest.TestCase):
         summary = pd.read_csv(output / 'metrics_summary.csv')
         metadata = json.loads((output / 'evaluation_metadata.json').read_text())
         self.assertEqual(metadata['checkpoint'], str(checkpoint.resolve()))
-        self.assertFalse(metadata['finetune'])
+        self.assertIs(metadata['finetune'], False)
+        self.assertIs(metadata['resolved_config']['evaluation']['finetune'], False)
+        self.assertIn('finetune=False', console.getvalue())
+        self.assertNotIn('Model-side output-head adaptation:', console.getvalue())
+        self.assertEqual(metadata['validation_context_percentages'], [0])
+        self.assertFalse(metadata['resolved_config']['data']['use_context'])
         self.assertTrue(metadata['fixed_targets'])
         self.assertAlmostEqual(metadata['average_r2'], summary.r2.mean())
         self.assertIn('Task: ' + GLOBAL_TASK_ID, console.getvalue())
@@ -261,10 +334,12 @@ class GlobalTaskTests(unittest.TestCase):
                                    1 - np.sum(error ** 2) / np.sum((group.true_yield - group.true_yield.mean()) ** 2))
             self.assertEqual(row.target_points, len(group))
         self.assertEqual(set(predictions.task_id), {GLOBAL_TASK_ID})
-        self.assertEqual(set(metrics.context_percentage), {0, 50})
-        self.assertEqual(len(metrics), 4)
-        self.assertEqual(set(contexts.context_size), {3})
+        self.assertEqual(set(metrics.context_percentage), {0})
+        self.assertEqual(set(metrics.context_size), {0})
+        self.assertEqual(len(metrics), 2)
+        self.assertTrue(contexts.empty)
         test_rows = set(data.tasks['test'][0]['row_id'].tolist())
+        self.assertTrue((metrics.target_points == len(test_rows)).all())
         repeat_targets = []
         for repeat in range(2):
             observed = set(contexts.loc[contexts.context_repeat == repeat, 'row_id'])
