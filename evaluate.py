@@ -115,7 +115,7 @@ def _make_plots(predictions: pd.DataFrame, metrics: pd.DataFrame, output: Path):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate R-DNP with optional model-side context adaptation")
-    parser.add_argument("--config", default="configs/rdnp.yaml")
+    parser.add_argument("--config", default="configs/rdnp_random.yaml")
     parser.add_argument("--checkpoint")
     parser.add_argument("--output-dir")
     parser.add_argument("--num-samples", type=int)
@@ -135,10 +135,17 @@ def main() -> None:
     device = resolve_device("cpu" if args.cpu else settings.get("device", "auto"))
     model = NeuralDiffusionProcess.load_from_checkpoint(str(checkpoint), map_location=device).to(device).eval()
     mean_only = model.training_stage == "mean"
-    data = ReactionTaskDataModule(config)
+    feature_metadata = model.hparams.get("feature_metadata")
+    data = ReactionTaskDataModule(
+        config, allow_legacy_features=not feature_metadata or feature_metadata.get("cache_version") == 2,
+    )
     data.setup("test")
+    if not model.hparams.get("feature_metadata") and data.feature_cache_version >= 3:
+        raise ValueError("Legacy checkpoints require their saved v2 task-core caches; retrain for full-reaction features")
+    if model.hparams.get("feature_metadata") and model.hparams["feature_metadata"] != data.feature_metadata:
+        raise ValueError("Checkpoint feature representation/settings do not match; use its saved config.yaml")
     for key, value in (("vocab_sizes", data.vocab_sizes), ("categorical_names", config["data"]["categorical_conditions"]),
-                       ("continuous_dim", data.continuous_dim), ("rxnfp_dim", int(config["rxnfp"]["embedding_dim"]))):
+                       ("continuous_dim", data.continuous_dim), ("rxnfp_dim", data.feature_dim)):
         if model.hparams[key] != value:
             raise ValueError(f"Checkpoint {key} does not match the evaluation data; use its saved config.yaml")
     num_samples = args.num_samples if args.num_samples is not None else int(settings.get("num_samples", 50))

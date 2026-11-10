@@ -73,7 +73,8 @@ class NeuralDiffusionProcess(pl.LightningModule):
                  training_cfg: Mapping[str, Any], vocab_sizes: Mapping[str, int],
                  categorical_names: Sequence[str], continuous_dim: int, rxnfp_dim: int,
                  context_ratios: Sequence[float], min_context: int = 1,
-                 evaluation_cfg: Mapping[str, Any] | None = None):
+                 evaluation_cfg: Mapping[str, Any] | None = None,
+                 feature_metadata: Mapping[str, Any] | None = None):
         super().__init__()
         model_cfg, diffusion_cfg, training_cfg = dict(model_cfg), dict(diffusion_cfg), dict(training_cfg)
         vocab_sizes, categorical_names = dict(vocab_sizes), list(categorical_names)

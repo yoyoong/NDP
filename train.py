@@ -102,7 +102,7 @@ def _run_paths(config: Dict[str, Any], args: argparse.Namespace) -> tuple[Path, 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train ANP mean + residual epsilon diffusion")
-    parser.add_argument("--config", default="configs/rdnp.yaml")
+    parser.add_argument("--config", default="configs/rdnp_random.yaml")
     parser.add_argument("--stage", choices=["mean", "residual", "joint"])
     parser.add_argument("--max-epochs", type=int)
     parser.add_argument("--init-checkpoint", help="Initialize a new stage from a trained R-DNP checkpoint")
@@ -113,7 +113,7 @@ def main() -> None:
     parser.add_argument("--gpu", help="Physical GPU id(s), e.g. 0")
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--fast-dev-run", action="store_true")
-    parser.add_argument("--rebuild-data", action="store_true")
+    parser.add_argument("--rebuild-features", action="store_true", help="Force recomputation; current features are otherwise prepared automatically")
     parser.add_argument("--no-wandb", action="store_true")
     args = parser.parse_args()
     if args.resume and args.init_checkpoint:
@@ -141,12 +141,13 @@ def main() -> None:
     pl, callbacks, loggers = lightning_imports()
     pl.seed_everything(int(config["seed"]), workers=True)
     torch.set_float32_matmul_precision("high")
-    data = ReactionTaskDataModule(config, rebuild_cache=args.rebuild_data)
+    data = ReactionTaskDataModule(config, rebuild_cache=args.rebuild_features)
     data.setup("fit")
     model = NeuralDiffusionProcess(
         model_cfg=config["model"], diffusion_cfg=config["diffusion"], training_cfg=training,
         vocab_sizes=data.vocab_sizes, categorical_names=config["data"]["categorical_conditions"],
-        continuous_dim=data.continuous_dim, rxnfp_dim=int(config["rxnfp"]["embedding_dim"]),
+        continuous_dim=data.continuous_dim, rxnfp_dim=data.feature_dim,
+        feature_metadata=data.feature_metadata,
         context_ratios=[p / 100 for p in context_percentages(config)],
         min_context=int(config["data"].get("min_context", 1)) if config["data"].get("use_context", True) else 0,
         evaluation_cfg={key: config["evaluation"][key] for key in ("finetune", "finetune_steps", "finetune_lr")
@@ -156,6 +157,10 @@ def main() -> None:
     source_path = str(last_path) if args.resume else args.init_checkpoint
     if source_path:
         source = NeuralDiffusionProcess.load_from_checkpoint(source_path, map_location="cpu")
+        if not source.hparams.get("feature_metadata") and data.feature_cache_version >= 3:
+            raise ValueError("Legacy checkpoints use task-core inputs. Train a new model for full-reaction features.")
+        if source.hparams.get("feature_metadata") and source.hparams["feature_metadata"] != model.hparams["feature_metadata"]:
+            raise ValueError("Checkpoint representation/settings differ from the requested features")
         for key in ("categorical_names", "vocab_sizes", "continuous_dim", "rxnfp_dim"):
             if source.hparams[key] != model.hparams[key]:
                 raise ValueError(f"Checkpoint {key} differs from the requested model/data configuration")

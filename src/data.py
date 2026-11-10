@@ -17,6 +17,9 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from .utils import lightning_imports, load_config
+from .features.extract_features import (
+    CACHE_VERSION, feature_row_keys, feature_signature, resolve_feature_config,
+)
 
 pl, _, _ = lightning_imports()
 
@@ -193,7 +196,7 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     Explicit YAML values are retained as overrides, except that random splits
     always disable context and fine-tuning in training, validation and evaluation.
     """
-    resolved = copy.deepcopy(dict(config))
+    resolved = resolve_feature_config(config)
     data = resolved.setdefault("data", {})
     dataset = _dataset_key(str(data.get("dataset")))
     spec = DATASETS[dataset]
@@ -256,6 +259,9 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     data.setdefault("processor", spec["processor"])
     data.setdefault("sheet_name", spec.get("sheet_name", 0))
     data.setdefault("columns", copy.deepcopy(COMMON_COLUMN_ALIASES))
+    for kind in ("categorical_conditions", "continuous_conditions"):
+        if resolved["features"].get(kind) is not None:
+            data.setdefault(kind, list(resolved["features"][kind]))
     data.setdefault(
         "categorical_conditions",
         list(axis_spec.get("categorical_conditions", spec["categorical_conditions"])),
@@ -288,19 +294,22 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     paths.setdefault("experiment_dir", str(experiment_dir))
     legacy_embedding_cache = paths.pop("embedding_cache", None)
     paths.pop("split_file", None)
-    if "embedding_caches" not in paths:
-        base = Path(legacy_embedding_cache) if legacy_embedding_cache else artifact_dir / f"rxnfp_{split_method}.pt"
+    method = data["representation"]
+    signature = feature_signature(resolved)[:12]
+    paths.setdefault("feature_bank", str(artifact_dir.parent / "features" / method / f"{signature}.pt"))
+    if "embedding_caches" not in paths and legacy_embedding_cache:
+        base = Path(legacy_embedding_cache)
         paths["embedding_caches"] = {
             name: str(base.with_name(f"{base.stem}_{name}{base.suffix}"))
             for name in SPLIT_NAMES
         }
-    else:
+    elif "embedding_caches" in paths:
         missing = [name for name in SPLIT_NAMES if name not in paths["embedding_caches"]]
         if missing:
             raise KeyError(f"paths.embedding_caches is missing entries: {missing}")
     if "split_csvs" not in paths:
         paths["split_csvs"] = {
-            name: str(Path(paths["embedding_caches"][name]).with_name(f"{split_method}_{name}.csv"))
+            name: str(artifact_dir / f"{split_method}_{name}.csv")
             for name in SPLIT_NAMES
         }
     else:
@@ -418,6 +427,8 @@ def _prepare_buchwald_ahneman(frame: pd.DataFrame, aliases: Mapping[str, List[st
         "source_row": np.arange(len(frame), dtype=np.int64),
         "electrophile": frame[aryl_halide].astype(str),
         "nucleophile": "4-methylaniline",
+        # Constant catalyst in the authors' Ahneman reaction preprocessing.
+        "catalyst": "O=S(=O)(O[Pd]1~[NH2]C2C=CC=CC=2C2C=CC=CC1=2)C(F)(F)F",
         "ligand": frame[ligand],
         "base": frame[base],
         "additive": frame[additive],
@@ -599,7 +610,10 @@ def _assign_task_cores(
     return frame
 
 
-def load_reaction_frame(config: Mapping[str, Any]) -> Tuple[pd.DataFrame, Dict[str, str], List[str]]:
+def load_reaction_frame(
+    config: Mapping[str, Any], *, for_features: bool = False,
+) -> Tuple[pd.DataFrame, Dict[str, str], List[str]]:
+    """Load source chemistry; feature preparation bypasses task grouping/filtering."""
     config = resolve_dataset_config(config)
     paths = config["paths"]
     aliases = config["data"]["columns"]
@@ -637,11 +651,6 @@ def load_reaction_frame(config: Mapping[str, Any]) -> Tuple[pd.DataFrame, Dict[s
         frame = _prepare_reaxys_multicondi_yield(frame)
 
     task_fields = config["data"].get("task_fields", ["electrophile", "nucleophile"])
-    frame = _assign_task_cores(
-        frame,
-        task_fields,
-        str(config["data"].get("task_core_strategy", "reaction")),
-    )
     required_semantics = [*task_fields, *config["data"]["categorical_conditions"]]
     if raw_path.exists() and any(resolve_column(frame.columns, aliases[key]) is None for key in required_semantics):
         frame = _merge_raw_metadata(frame, read_table(raw_path, sheet_name=sheet_name), aliases)
@@ -656,7 +665,7 @@ def load_reaction_frame(config: Mapping[str, Any]) -> Tuple[pd.DataFrame, Dict[s
         if column is not None:
             resolved[semantic] = column
 
-    required = ["reaction", "yield", *task_fields, *config["data"]["categorical_conditions"]]
+    required = ["reaction"] if for_features else ["reaction", "yield", *task_fields, *config["data"]["categorical_conditions"]]
     for semantic in required:
         if semantic not in resolved:
             raise KeyError(f"Required semantic column '{semantic}' was not detected. Resolved: {resolved}")
@@ -674,7 +683,19 @@ def load_reaction_frame(config: Mapping[str, Any]) -> Tuple[pd.DataFrame, Dict[s
     clean["source_row"] = clean.get("source_row", pd.Series(frame.index, index=frame.index))
     clean["reaction"] = clean["reaction"].astype(str)
     if "product" not in clean:
-        clean["product"] = clean["reaction"].str.split(">>", n=1).str[-1]
+        clean["product"] = clean["reaction"].str.rsplit(">", n=1).str[-1]
+
+    # Record source chemistry before task-specific canonicalization or filtering.
+    # Labels, numerical conditions and grouping settings do not enter these IDs.
+    clean["__feature_row_key"] = feature_row_keys(clean, config)
+    if for_features:
+        if clean.empty:
+            raise ValueError("Cannot extract features from an empty dataset")
+        return clean.reset_index(drop=True), resolved, []
+
+    clean = _assign_task_cores(
+        clean, task_fields, str(config["data"].get("task_core_strategy", "reaction")),
+    )
 
     for column in [*task_fields, *config["data"]["categorical_conditions"]]:
         clean[column] = clean[column].fillna(MISSING_CATEGORY).astype(str)
@@ -987,7 +1008,7 @@ def extract_raw_split_frames(
 
 def frame_fingerprint(frame: pd.DataFrame) -> str:
     """Include conditions as well as labels so exported split rows stay current."""
-    columns = sorted(frame.columns)
+    columns = sorted(column for column in frame.columns if column not in {"__feature_row_key", "__feature_row"})
     digest = hashlib.sha256(json.dumps(columns).encode("utf-8"))
     digest.update(pd.util.hash_pandas_object(frame[columns], index=False).to_numpy().tobytes())
     return digest.hexdigest()
@@ -1002,7 +1023,7 @@ def split_cache_metadata(
         "task_fields": list(config["data"].get("task_fields", [])),
         "min_task_size": int(config["data"].get("min_task_size", 1)),
         "seed": int(config["seed"]),
-        "model_name": str(config["rxnfp"].get("model_name", "bert_ft")),
+        "model_name": str(config["features"]["rxnfp"].get("model_name", "bert_ft")),
         "requested_ratios": assignment.requested_ratios,
         "effective_ratios": assignment.effective_ratios,
         "frame_fingerprint": frame_fingerprint(frame),
@@ -1028,7 +1049,7 @@ def load_split_embedding_caches(
         path = Path(config["paths"]["embedding_caches"][name])
         if not path.exists():
             raise FileNotFoundError(
-                f"RXNFP {name} cache not found: {path}. Training prepares caches automatically."
+                f"RXNFP {name} cache not found: {path}. Start training again to prepare the current features."
             )
         payload = torch.load(path, map_location="cpu", weights_only=False)
         if not isinstance(payload, dict) or payload.get("version") != 2:
@@ -1124,10 +1145,11 @@ def collate_tasks(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 class ReactionTaskDataModule(pl.LightningDataModule):
-    def __init__(self, config: Mapping[str, Any], rebuild_cache: bool = False):
+    def __init__(self, config: Mapping[str, Any], rebuild_cache: bool = False, *, allow_legacy_features: bool = False):
         super().__init__()
         self.config = resolve_dataset_config(config)
         self.rebuild_cache = rebuild_cache
+        self.allow_legacy_features = allow_legacy_features
         self.frame: Optional[pd.DataFrame] = None
         self.resolved_columns: Dict[str, str] = {}
         self.continuous_columns: List[str] = []
@@ -1136,6 +1158,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
         self.split: Dict[str, List[str]] = {}
         self.split_row_counts: Dict[str, int] = {}
         self.tasks: Dict[str, List[Dict[str, Any]]] = {}
+        self.feature_cache_version: Optional[int] = None
 
     @property
     def vocab_sizes(self) -> Dict[str, int]:
@@ -1144,6 +1167,15 @@ class ReactionTaskDataModule(pl.LightningDataModule):
     @property
     def continuous_dim(self) -> int:
         return len(self.continuous_columns)
+
+    @property
+    def feature_dim(self) -> int:
+        return int(self.config["features"]["embedding_dim"])
+
+    @property
+    def feature_metadata(self) -> Dict[str, Any]:
+        return {"representation": self.config["data"]["representation"],
+                "signature": feature_signature(self.config), "cache_version": self.feature_cache_version}
 
     @property
     def batch_size_setting(self) -> str:
@@ -1164,12 +1196,27 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             return
         frame, resolved, continuous = load_reaction_frame(self.config)
         cores = infer_reaction_cores(frame)
-        # Lazy import: a warm cache never imports RXNFP or loads its Transformer.
-        from .rxnfp_features import prepare_split_data
-        embeddings, row_indices = prepare_split_data(
-            self.config, frame=frame, resolved=resolved, cores=cores,
-            overwrite=self.rebuild_cache,
+        from .features.extract_features import load_feature_caches, prepare_features
+        assignment = create_data_split(frame, self.config)
+        caches = self.config["paths"].get("embedding_caches", {})
+        cache_path = Path(caches["train"]) if "train" in caches else None
+        # Legacy task-core features are only allowed for explicitly requested
+        # old-checkpoint evaluation. New training always prepares complete rows.
+        legacy = (
+            self.allow_legacy_features and not self.rebuild_cache
+            and self.config["data"]["representation"] == "rxnfp"
+            and cache_path is not None and cache_path.is_file()
+            and torch.load(cache_path, map_location="cpu", weights_only=False).get("version") == 2
         )
+        if legacy:
+            embeddings, row_indices = load_split_embedding_caches(
+                self.config, frame, cores, self.feature_dim, assignment=assignment,
+            )
+        else:
+            payload = prepare_features(self.config, overwrite=self.rebuild_cache)
+            embeddings, row_indices = load_feature_caches(self.config, frame, assignment, payload=payload)
+        self.feature_cache_version = 2 if legacy else CACHE_VERSION
+        frame["__feature_row"] = np.arange(len(frame))
         split_frames = {
             name: frame.iloc[indices].copy()
             for name, indices in row_indices.items()
@@ -1266,16 +1313,11 @@ class ReactionTaskDataModule(pl.LightningDataModule):
                 task = {
                     "task_id": task_id,
                     "task_label": GLOBAL_TASK_LABEL if global_task else first["task_label"],
-                    "rxnfp": (
-                        torch.stack(
-                            [
-                                embeddings[split_name][row_task_id]
-                                for row_task_id in group["task_id"]
-                            ]
-                        )
-                        if global_task
-                        else embeddings[split_name][task_id]
-                    ),
+                    # Historical field name retained for checkpoint/model compatibility.
+                    "rxnfp": (embeddings[split_name][task_id] if legacy and not global_task else torch.stack(
+                        [embeddings[split_name][row_task_id] for row_task_id in group["task_id"]] if legacy else
+                        [embeddings[split_name][int(index)] for index in group["__feature_row"]]
+                    )),
                     "categorical": categorical_indices,
                     "continuous": torch.tensor(continuous_values, dtype=torch.float32),
                     "y": torch.tensor(group["yield"].to_numpy(np.float32)).unsqueeze(-1),
@@ -1370,9 +1412,14 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
     cores = infer_reaction_cores(frame)
     assignment = create_data_split(frame, config)
     if require_embeddings:
-        load_split_embedding_caches(
-            config, frame, cores, int(config["rxnfp"]["embedding_dim"]), assignment=assignment,
-        )
+        caches = config["paths"].get("embedding_caches", {})
+        path = Path(caches["train"]) if "train" in caches else None
+        if (config["data"]["representation"] == "rxnfp" and path is not None and path.is_file()
+                and torch.load(path, map_location="cpu", weights_only=False).get("version") == 2):
+            load_split_embedding_caches(config, frame, cores, int(config["features"]["embedding_dim"]), assignment=assignment)
+        else:
+            from .features.extract_features import load_feature_caches
+            load_feature_caches(config, frame, assignment)
     global_task = config["data"]["split_method"] == "random"
     task_sizes = (
         pd.Series([len(frame)]) if global_task else frame.groupby("task_id").size()
@@ -1406,19 +1453,18 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Prepare missing/stale data caches and inspect the HTE data split"
+        description="Inspect the HTE data split and prepare current reaction features"
     )
-    parser.add_argument("--config", default="configs/rdnp.yaml")
+    parser.add_argument("--config", default="configs/rdnp_random.yaml")
     parser.add_argument(
         "--require-embeddings",
         action="store_true",
         help=(
-            "Compatibility flag; caches are always checked and prepared as needed"
+            "Compatibility flag; features are always checked and prepared"
         ),
     )
-    parser.add_argument("--overwrite", action="store_true", help="Recompute RXNFP vectors and rebuild split files")
     args = parser.parse_args()
-    data = ReactionTaskDataModule(load_config(args.config), rebuild_cache=args.overwrite)
+    data = ReactionTaskDataModule(load_config(args.config))
     data.setup()
     print(json.dumps(data.summary(), indent=2, ensure_ascii=False))
 

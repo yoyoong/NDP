@@ -4,26 +4,21 @@ logging:
   wandb:
     enabled: false
     project: RDNP
-    name: buchwald_hartwig_ahneman.random
+    name: suzuki_miyaura_perera.substrate
     mode: online
 
 data:
-  dataset: buchwald_hartwig_ahneman
-  split_method: random
-  split_ratios: [0.7, 0, 0.3]
+  representation: rxnfp
+  dataset: suzuki_miyaura_perera
+  split_method: substrate
+  split_ratios: [0.7, 0.15, 0.15]
   min_task_size: 10
   # Context settings apply only to task splits; random always uses K=0.
   use_context: true
-  context_percentages: [0] # [0, 1.25, 2.5, 5, 10, 20]
+  context_percentages: [0, 1.25, 2.5, 5, 10, 20] # [0, 1.25, 2.5, 5, 10, 20]
   min_context: 1
   task_batch_size: 1
   num_workers: 0
-
-rxnfp:
-  embedding_dim: 256
-  model_name: bert_ft
-  batch_size: 32
-  force_cpu: true
 
 model:
   hidden_dim: 128
@@ -31,16 +26,8 @@ model:
   context_layers: 2
   target_layers: 2
   dropout: 0.1
-  # One scalar yield competes with 448 structural/condition coordinates.
+  # Scale the scalar yield channel alongside structural/condition features.
   context_y_scale: 64.0
-  condition_embedding_dims:
-    electrophile: 64
-    reagent: 64
-    catalyst: 64
-    ligand: 64
-    base: 64
-    solvent: 64
-    additive: 64
   time_embedding_dim: 64
 
 diffusion:
@@ -59,7 +46,7 @@ training:
   cuda_visible_devices: "0"
   lr: 0.0001
   weight_decay: 0.0001
-  max_epochs: 200
+  max_epochs: 500
   check_val_every_n_epoch: 10
   patience: 50
   accelerator: auto

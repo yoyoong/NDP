@@ -70,6 +70,7 @@ class GlobalTaskTests(unittest.TestCase):
             },
             "paths": {
                 "raw_data": str(self.root / "raw.csv"),
+                "data_root": str(self.root / "data"),
                 "embedding_caches": {
                     name: str(self.root / f"{name}.pt") for name in SPLIT_NAMES
                 },
@@ -127,7 +128,7 @@ class GlobalTaskTests(unittest.TestCase):
                 },
                 config["paths"]["embedding_caches"][name],
             )
-        data = ReactionTaskDataModule(config)
+        data = ReactionTaskDataModule(config, allow_legacy_features=True)
         data.setup()
         return data
 
@@ -141,6 +142,7 @@ class GlobalTaskTests(unittest.TestCase):
             categorical_names=["ligand"],
             continuous_dim=data.continuous_dim,
             rxnfp_dim=4,
+            feature_metadata=data.feature_metadata,
             context_ratios=[p / 100 for p in context_percentages(config)],
             min_context=config["data"]["min_context"],
             evaluation_cfg={key: config["evaluation"][key] for key in ("finetune", "finetune_steps", "finetune_lr")
@@ -381,8 +383,11 @@ class GlobalTaskTests(unittest.TestCase):
         self.assertEqual(other_summary[0]['task_id'], 'beta')
         self.assertLess(other_summary[0]['r2'], summary[0]['r2'])
 
-    def test_legacy_epsilon_checkpoint_transfer_preserves_mean_and_resets_head(self):
-        data = self.build_data()
+    @patch("src.features.rxnfp_features.generate_rxnfp", side_effect=lambda reactions, settings: torch.zeros(len(reactions), 4))
+    def test_legacy_epsilon_checkpoint_transfer_preserves_mean_and_resets_head(self, generate):
+        self.build_data()
+        data = ReactionTaskDataModule(self.config)
+        data.setup()
         source = self.build_model(data).eval()
         pl, _, _ = lightning_imports()
         source_path = self.root / 'source.ckpt'
@@ -405,7 +410,8 @@ class GlobalTaskTests(unittest.TestCase):
                                    target.predict_task_mean(data.tasks['train'][0], context, query),
                                    atol=1e-6, rtol=1e-5)
 
-    def test_mean_then_residual_cli_freezes_the_complete_base_predictor(self):
+    @patch("src.features.rxnfp_features.generate_rxnfp", side_effect=lambda reactions, settings: torch.zeros(len(reactions), 4))
+    def test_mean_then_residual_cli_freezes_the_complete_base_predictor(self, generate):
         self.build_data()
         self.config['training'].update(max_epochs=1, patience=2)
         config_file = self.root / 'config.yaml'

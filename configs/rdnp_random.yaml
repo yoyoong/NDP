@@ -1,0 +1,84 @@
+seed: 42
+
+logging:
+  wandb:
+    enabled: false
+    project: RDNP
+    name: buchwald_hartwig_ahneman.random
+    mode: online
+
+data:
+  representation: rxnfp
+  dataset: buchwald_hartwig_ahneman
+  split_method: random
+  split_ratios: [0.7, 0, 0.3]
+  min_task_size: 10
+  # Context settings apply only to task splits; random always uses K=0.
+  use_context: false
+  context_percentages: [0]
+  min_context: 0
+  task_batch_size: 1
+  num_workers: 0
+
+model:
+  hidden_dim: 128
+  num_heads: 8
+  context_layers: 2
+  target_layers: 2
+  dropout: 0.1
+  # Scale the scalar yield channel alongside structural/condition features.
+  context_y_scale: 64.0
+  time_embedding_dim: 64
+
+diffusion:
+  # Same network and epsilon-MSE objective, with a stable analytic epsilon skip.
+  prediction_type: v
+  # Epsilon prediction on raw residuals. alpha_bar_T ~ 4e-5 for this schedule.
+  steps: 1000
+  beta_start: 0.0001
+  beta_end: 0.02
+  schedule: linear
+  sampling_steps: 100
+  ddim_eta: 0.0
+
+training:
+  stage: mean
+  cuda_visible_devices: "0"
+  # Selected on independent inner validation / three-fold CV, seed=42.
+  lr: 0.001
+  weight_decay: 1.0
+  # Refit all training rows for the CV-selected number of epochs.
+  max_epochs: 1825
+  check_val_every_n_epoch: 1825
+  patience: 50
+  accelerator: auto
+  devices: 1
+  precision: 32-true
+  gradient_clip_val: 1.0
+  log_every_n_steps: 1
+  mean_loss_weight: 1.0
+  diffusion_loss_weight: 1.0
+  # Keep the measured task responses unchanged. A 0.15 shift hurt validation
+  # relative to no shift in the Perera substrate comparison.
+  task_shift_std: 0.0
+  validation_context_percentages: [0]
+  validation_draws: 1
+  validation_samples: 8
+  validation_sampling_steps: 100
+
+evaluation:
+  cuda_visible_devices: "0"
+  # Adapt a temporary output head once per Context set inside model.sample_task.
+  # False (or omitted) preserves inference without parameter updates.
+  # random always overrides finetune to false.
+  finetune: false
+  finetune_steps: 100
+  finetune_lr: 0.001
+  # Context levels and seed are restored from the checkpoint's validation settings.
+  repeats: 5
+  num_samples: 50
+  sample_batch_size: 10
+  sampling_steps: 100
+  interval_level: 0.95
+  variance_floor: 0.0001
+  device: auto

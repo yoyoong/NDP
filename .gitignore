@@ -1,4 +1,5 @@
 # data
+*.lock
 *.csv
 *.pdf
 *.png

@@ -11,3 +11,4 @@ tensorboard>=2.14
 wandb>=0.16
 transformers==4.25.1
 rxnfp==0.1.0
+drfp==0.3.6

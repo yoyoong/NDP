@@ -1,10 +1,59 @@
 # R-DNP：条件残差扩散神经过程
 
-模型只包含条件特征编码、ANP Context Encoder、条件均值预测器和残差 Denoiser。采样支持直接读取 Context，或先用 Context 适应一个临时输出头。唯一配置入口是 `configs/rdnp.yaml`。
+模型只包含条件特征编码、ANP Context Encoder、条件均值预测器和残差 Denoiser。采样支持直接读取 Context，或先用 Context 适应一个临时输出头。模型配置入口为 `configs/rdnp_random.yaml` 和 `configs/rdnp_task.yaml`，特征配置统一在 `configs/features.yaml`。
+
+
+## 自动特征准备
+
+直接运行训练即可。`train.py` 根据模型配置中的数据集和 `data.representation`，在训练启动时准备所选反应表征；评估也会检查并更新需要的特征。无需独立提取命令。
+
+`configs/features.yaml` 仅管理编码器参数、条件列选择、分子角色输入、名称到 SMILES 的映射和类别 embedding 维数。数据集、输入路径、划分方式和随机种子来自 `configs/rdnp_random.yaml` 或 `configs/rdnp_task.yaml`；条件列为 `null` 时采用对应数据集/任务的默认角色配置。表征方法直接在模型 YAML 的 `data.representation` 中选择，可取 `rxnfp`、`drfp`、`role_aware_morgan`；特征参数自动从 `configs/features.yaml` 加载。训练保存的配置包含这些参数的快照，恢复和评估时沿用该次运行的设置。
+
+训练默认复用与当前化学输入和参数匹配的有效向量。每次启动都会重新读取源数据并组装完整反应输入；新增反应、底物/条件分子/产物变化或损坏的向量会自动重算，特征参数或缓存格式不匹配时会自动重建。温度、时间和产率变化会重新进入数据处理；分子结构未改变时，指纹可以继续复用。`--rebuild-features` 可在训练中强制重算全部所选特征。特征准备保持 Python、NumPy 和 PyTorch 的随机状态，避免缓存冷热影响模型初始化。
+
+| 方法 | 默认维数 | 定义与实现参考 |
+| --- | ---: | --- |
+| `rxnfp` | 256 | [RXNFP 作者实现](https://github.com/rxn4chemistry/rxnfp)，对完整反应 SMILES 编码 |
+| `drfp` | 2048 | [DRFP 论文](https://doi.org/10.1039/D1DD00006C)、[作者编码器](https://github.com/reymond-group/drfp/blob/main/src/drfp/fingerprint.py)，半径 3、包含整环；反应物与条件合并后对产物做子结构集合对称差 |
+| `role_aware_morgan` | 12294 | [Role-aware Morgan 论文](https://arxiv.org/abs/2609.22167)、[作者 common.py](https://github.com/chinmaymirji/morgan-fp-yield-prediction/blob/main/training_scripts/utils/common.py)，半径 2、2048 维计数指纹、手性、逐分子截断至 50 再 `log1p` |
+
+Morgan 按反应物 R、试剂/条件 M、产物 P 求和后拼接 `[R, M, P, P-R, P-(R+M), abs(P-(R+M))]`，再加入原实现的六个标量：三种角色的组分数量、反应物/试剂存在标志、组分总数。产物支持多个组分。DRFP 接入方式同时参考了作者的 [Ahneman 产率预测预处理](https://github.com/reymond-group/drfp/blob/main/scripts/encoding/encode_buchwald_hartwig_reactions.py) 和 [alchemical_pairs 的应用代码](https://github.com/reymond-group/alchemical_pairs/blob/main/fda_approved.ipynb)。这里只复用表征设计，训练器仍为 R-DNP。
+
+每个实验行使用自己的完整反应特征，包含反应物、可用的 reagent/catalyst/ligand/base/solvent/additive 分子和产物；任务分组不再决定特征输入。Ahneman 从原始底物构造产物，并补入作者预处理中的固定钯催化剂；Perera 从完整反应的左侧分离底物，其余分子保留为条件。原子映射号移除、组分规范化排序；同一分子从反应字符串和条件列重复出现时避免重复加入，输入已有的重复组分保留。
+
+RXNFP 默认使用 `rxnfp.input_format: precursors`，将组分转换为预训练模型使用的 `反应物.条件>>产物`。其词表中没有单独的 `>`，直接使用三段角色字符串会将两个分隔符编码为 `[UNK]`；DRFP 和 Role-aware Morgan 仍接收三段角色输入。该格式设置参与缓存签名，修复后的新训练会自动生成新缓存。已有保存配置缺少此字段时保留原有输入行为，以便复现相应 checkpoint；更改输入格式需要重新训练。
+
+新 RXNFP 包含完整逐行条件，区别于旧实现的任务级反应核心输入；规范化 SMILES 和组分排序也会改变 Transformer 输入。当前条件 embedding 默认为 16 维，旧 task 配置为 64 维。比较新旧方法时应分别控制这些因素，不能将差异视为单纯的代码迁移。
+
+名称或编号无法直接生成分子指纹时保留已有类别 embedding，并给出提示；可在 `inputs.smiles_mappings` 中补充分子结构，例如 `base: {triethylamine: CCN(CC)CC}`。条件列已有 SMILES 或完整反应已携带的分子会保留。温度、时间沿用训练集的插补、标准化，不从验证或测试产率学习特征。产率、任务 ID 和行号不参与指纹计算。
+
+缓存保存在 `data/<dataset>/features/<representation>/<signature>.pt`，按数据集、表征方法和参数签名区分，相同反应去重存储。random/task 划分共用同一特征库；训练按当前 seed、比例、任务分组和筛选条件在内存中选择行。写入时加锁并原子替换；按源行和分子输入对齐，检查参数、维数和有限性。新训练使用完整逐行反应表征；已有 v2 任务核心缓存仅供旧 checkpoint 评估使用。
+
+例如，在 `configs/rdnp_random.yaml` 中设置：
+
+```yaml
+data:
+  representation: drfp  # 也可选 rxnfp 或 role_aware_morgan
+  dataset: buchwald_hartwig_ahneman
+  split_method: random
+```
+
+然后直接训练和评估：
+
+```bash
+python train.py --config configs/rdnp_random.yaml --gpu 0
+
+# 首次运行保存的配置；后续版本使用终端输出的实际 config-vN.yaml
+python evaluate.py --config checkpoints/buchwald_hartwig_ahneman/random/config.yaml --gpu 0
+```
+
+checkpoint 和评估结果按数据集/任务类型保存到 `checkpoints/<dataset>/<split_method>/`、`outputs/<dataset>/<split_method>/`。更换表征方法继续使用这两个目录，新训练通过 `-v1`、`-v2` 等文件名后缀区分。评估使用该次训练保存的配置，特征选择和实际 checkpoint 会随配置一起恢复。
+
+有 Context 的任务划分使用 `configs/rdnp_task.yaml`，目录同样按其中的 `data.dataset` 和 `data.split_method` 生成。CPU 运行将 `--gpu 0` 改为 `--cpu`。
 
 ## 模型与损失
 
-产率在数据处理中统一为 `[0,1]`，连续反应条件使用训练集统计量标准化。分类条件使用 embedding，与 RXNFP 和连续条件拼接为 `X`。
+产率在数据处理中统一为 `[0,1]`，连续反应条件使用训练集统计量标准化。分类条件使用 embedding，与反应特征和连续条件拼接为 `X`。
 
 \[
 H_C=E_\phi(X_C,Y_C),\qquad \mu_T=g_\phi(X_T,H_C)
@@ -45,10 +94,10 @@ Denoiser 输入 `Delta_t, t, X_T, H_C, stopgrad(mu_T)`，保留 Target Self-Atte
 在项目目录、已安装 `requirements.txt` 依赖的环境中运行：
 
 ```bash
-python train.py --config configs/rdnp.yaml --stage joint --max-epochs 500 --gpu 0
+python train.py --config configs/rdnp_random.yaml --stage joint --max-epochs 500 --gpu 0
 ```
 
-数据预处理自动执行并复用 RXNFP 缓存，无需单独运行预处理脚本。`suzuki_miyaura_perera` 按底物组成任务使用 `split_method: substrate`；`random` 按行划分，再把每个 split 组织成一个全局任务。`random` 的训练、验证和评估始终使用 K=0，忽略 `use_context: true`、`context_percentages`、`validation_context_percentages` 和 `min_context`；全部行作为 Target。只有按任务划分时才可使用 Context，并遵循 `use_context` 配置。
+训练启动时自动检查并准备当前特征，缓存可供多次训练复用。`suzuki_miyaura_perera` 按底物组成任务使用 `split_method: substrate`；`random` 按行划分，再把每个 split 组织成一个全局任务。`random` 的训练、验证和评估始终使用 K=0，忽略 `use_context: true`、`context_percentages`、`validation_context_percentages` 和 `min_context`；全部行作为 Target。只有按任务划分时才可使用 Context，并遵循 `use_context` 配置。
 
 训练伪代码：
 
@@ -85,8 +134,8 @@ for task in training_tasks:
 建议先分阶段训练，确认均值预测器后再训练残差。新运行使用独立后缀，保留旧失败运行用于比较：
 
 ```bash
-python train.py --config configs/rdnp.yaml --stage mean --run-name repair-mean --max-epochs 300 --gpu 0
-python train.py --config configs/rdnp.yaml --stage residual --run-name repair-residual \
+python train.py --config configs/rdnp_random.yaml --stage mean --run-name repair-mean --max-epochs 300 --gpu 0
+python train.py --config configs/rdnp_random.yaml --stage residual --run-name repair-residual \
   --init-checkpoint checkpoints/suzuki_miyaura_perera/substrate/best-repair-mean.ckpt \
   --max-epochs 500 --gpu 0
 ```
@@ -100,7 +149,7 @@ python train.py --config checkpoints/suzuki_miyaura_perera/substrate/config.yaml
   --resume --max-epochs 1000 --gpu 0
 ```
 
-`--fast-dev-run` 用于单 batch 检查，不保存 checkpoint；`--rebuild-data` 强制重建特征缓存。数据对齐已经检查过，本次修复无需重建数据。不要用旧保存配置恢复失败运行来代替新配置训练；`--resume` 不允许改变输出参数化或 Context 输入尺度。用 `--init-checkpoint` 迁移 epsilon 到 v 时会保留均值、重置 Denoiser，防止把同形状权重误当成另一种物理含义；改变输入尺度时会同时调整第一层标签列以保持初始化函数。
+`--fast-dev-run` 用于单 batch 检查，不保存 checkpoint；`--rebuild-features` 可强制重算当前训练表征，默认自动更新需要变化的特征。不要用旧保存配置恢复失败运行来代替新配置训练；`--resume` 不允许改变输出参数化或 Context 输入尺度。用 `--init-checkpoint` 迁移 epsilon 到 v 时会保留均值、重置 Denoiser，防止把同形状权重误当成另一种物理含义；改变输入尺度时会同时调整第一层标签列以保持初始化函数。
 
 ## 采样与评价
 
@@ -116,7 +165,7 @@ evaluation:
 `split_method: random` 时，配置解析始终强制 `evaluation.finetune: false`，无论配置或旧 checkpoint 是否启用；验证、评估日志和 metadata 均使用实际关闭后的设置。只有按任务划分时，`finetune: true` 才会启用适应，设为 `false` 或省略该字段则保持不更新参数的推理。`finetune_steps` 控制临时输出头的 Adam 更新步数，`finetune_lr` 是其学习率，与 `training.lr` 独立。只需保留这三个采样配置。旧的 `config-v5.yaml` 等保存配置没有新字段时默认关闭，要修改实际使用的那份配置，或用新配置显式指定已有 checkpoint：
 
 ```bash
-python evaluate.py --config configs/rdnp.yaml \
+python evaluate.py --config configs/rdnp_random.yaml \
   --checkpoint checkpoints/suzuki_miyaura_perera/substrate/best-v5.ckpt --gpu 0
 ```
 
@@ -186,9 +235,14 @@ mean 阶段仍生成 CSV、图片和 metadata，`R2 = base_R2`，最终点预测
 ## 文件组织
 
 ```text
-data/<dataset>/<split_method>/
-    rxnfp_<split_method>_{train,val,test}.pt
-    <split_method>_{train,val,test}.csv
+src/features/
+    __init__.py
+    extract_features.py  # 配置、输入组装、缓存及训练时自动准备
+    rxnfp_features.py
+    drfp_features.py
+    morgan_features.py
+data/<dataset>/features/<representation>/
+    <signature>.pt, <signature>.lock
 checkpoints/<dataset>/<split_method>/
     best.ckpt, last.ckpt, config.yaml, best.yaml
 outputs/<dataset>/<split_method>/
@@ -197,7 +251,7 @@ outputs/<dataset>/<split_method>/
     predicted_vs_true.png, context_size_vs_error.png, uncertainty_vs_context_size.png
 ```
 
-多次训练的配置和权重使用相同文件名后缀。训练指标在终端显示，可选通过 W&B 记录，不保存本地训练曲线 CSV 或训练摘要 JSON。评估生成的 CSV、PNG 和 JSON 使用固定文件名，每次评估直接覆盖输出目录中的同名文件，不随 checkpoint 添加版本后缀。`metrics_by_task_context.csv` 保留逐次指标，`predictions.csv` 保存按条件平均后的预测，`metrics_summary.csv` 每行对应一个任务和 Context 比例。终端按任务分别显示汇总，不打印全局 Average R2。metadata 的 `average_r2` 保留为各任务/比例汇总 R² 的宏平均，并记录新的聚合方法。保存的配置包含实际 checkpoint 和数据划分参数，复现实验时使用该配置。
+多次训练的配置和权重使用相同文件名后缀。训练指标在终端显示，可选通过 W&B 记录，不保存本地训练曲线 CSV 或训练摘要 JSON。评估生成的 CSV、PNG 和 JSON 使用固定文件名，每次评估直接覆盖输出目录中的同名文件，不随 checkpoint 添加版本后缀。`metrics_by_task_context.csv` 保留逐次指标，`predictions.csv` 保存按条件平均后的预测，`metrics_summary.csv` 每行对应一个任务和 Context 比例。终端按任务分别显示汇总，不打印全局 Average R2。metadata 的 `average_r2` 保留为各任务/比例汇总 R² 的宏平均，并记录新的聚合方法。保存的配置包含实际 checkpoint、特征参数快照和数据划分参数，复现实验时使用该配置。
 
 旧复杂分支的消融、诊断、试跑结果与对应 R-DNP 权重已清理；原始数据、数据缓存和其他数据集的原 NDP 结果保留。旧复杂架构 checkpoint 不兼容当前模型，需要重新训练。
 
