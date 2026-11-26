@@ -1,1 +1,1 @@
-"""Conditional Residual Diffusion Neural Process (R-DNP)."""
+"""Direct-y and mixed joint reaction diffusion neural processes."""

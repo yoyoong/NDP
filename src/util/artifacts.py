@@ -1,5 +1,15 @@
-"""Flat filenames shared by training and evaluation."""
+"""Project-local artifact paths and shared output filenames."""
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def local_path(path):
+    path=Path(path).expanduser().resolve()
+    if not path.is_relative_to(ROOT):
+        raise ValueError(f"Write path must stay inside {ROOT}: {path}")
+    return path
+
 
 
 def versioned_name(name: str, version: str = "") -> str:

@@ -1,0 +1,115 @@
+seed: 42
+logging:
+  wandb:
+    enabled: false
+    project: NDP
+    name: suzuki_miyaura_perera.substrate.yield
+    mode: online
+data:
+  dataset: suzuki_miyaura_perera
+  representation: drfp
+  split_method: substrate
+  split_ratios: [0.7, 0.15, 0.15]
+  min_task_size: 10
+  use_context: true
+  context_percentages: [0, 1.25, 2.5, 5, 10, 20]
+  min_context: 1
+  train_only_categorical_vocab: true
+  task_batch_size: 1
+  num_workers: 0
+features:
+  categorical_conditions: null
+  continuous_conditions: null
+  inputs:
+    include_conditions: true
+    agent_columns: [reagent, catalyst, ligand, base, solvent, additive]
+    smiles_mappings: {}
+  condition_embedding_dims:
+    electrophile: 64
+    reagent: 64
+    catalyst: 64
+    ligand: 64
+    base: 64
+    solvent: 64
+    additive: 64
+  rxnfp:
+    embedding_dim: 256
+    model_name: bert_ft
+    input_format: precursors
+    batch_size: 32
+    force_cpu: true
+  drfp:
+    n_bits: 2048
+    radius: 3
+    min_radius: 0
+    rings: true
+    include_hydrogens: false
+    root_central_atom: true
+    batch_size: 256
+  role_aware_morgan:
+    radius: 2
+    n_bits: 2048
+    count_clip: 50
+    use_chirality: true
+model:
+  yield_head: mlp
+  hidden_dim: 128
+  num_heads: 8
+  layers: 5
+  condition_embedding_dim: 32
+  dropout: 0.1
+  target_attention: false
+  auxiliary_context: false
+  auxiliary_fraction: 0.5
+  context_y_scale: 1.0
+  context_layers: 0
+diffusion:
+  mode: yield
+  prediction_type: x0
+  steps: 100
+  schedule: cosine
+training:
+  cuda_visible_devices: '2'
+  max_epochs: 500
+  check_val_every_n_epoch: 10
+  patience: null
+  log_every_n_steps: 1
+  enable_progress_bar: true
+  lr: 0.0001
+  weight_decay: 0.0001
+  ema_decay: 0.995
+  max_target_points: 384
+  max_context_points: 16
+  task_batch_size: 1
+  gradient_clip_val: 1.0
+  cpu_threads: 2
+  validation_context_percentages: [0, 1.25, 2.5, 5, 10, 20]
+  validation_samples: 32
+  validation_draws: 5
+  inverse_probability: 0.25
+  unconditional_probability: 0.2
+  yield_loss_weight: 1.0
+  continuous_loss_weight: 1.0
+  categorical_loss_weight: 1.0
+  terminal_yield_loss_weight: 0.0
+  validation_seed: 2026
+  validation_aggregation: predictions
+  seed: 42
+  task_shift_std: 0.0
+evaluation:
+  finetune: true
+  finetune_steps: 100
+  finetune_lr: 0.001
+  finetune_prior_strength: 0.001
+  finetune_objective: denoising
+  cuda_visible_devices: '2'
+  repeats: 5
+  num_samples: 32
+  sample_batch_size: 8
+  query_batch_size: 128
+  sampling_steps: 2
+  device: auto
+  interval_level: 0.95
+  variance_floor: 0.0001
+  checkpoint: null
+  matmul_precision: high

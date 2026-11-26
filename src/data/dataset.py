@@ -16,7 +16,8 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from .utils import lightning_imports, load_config
+from ..util.artifacts import ROOT as PROJECT_DIR
+from ..util.utils import lightning_imports, load_config
 from .features.extract_features import (
     CACHE_VERSION, feature_row_keys, feature_signature, resolve_feature_config,
 )
@@ -31,7 +32,6 @@ ZERO_VAL_TRAIN_SAMPLE_RATE = 0.10
 PREDEFINED_SPLIT_COLUMN = "__predefined_split"
 PREDEFINED_SOURCE_ROW_COLUMN = "__predefined_source_row"
 
-PROJECT_DIR = Path(__file__).resolve().parents[1]
 DATASET_DIR = Path("/home/hongyuyang_cluster/dataset/")
 HTE_DIR = Path("/home/hongyuyang_cluster/dataset/HTE")
 
@@ -102,6 +102,29 @@ COMMON_COLUMN_ALIASES: Dict[str, List[str]] = {
 
 
 DATASETS: Dict[str, Dict[str, Any]] = {
+    **{
+        name: {
+            "aliases": [f"USPTO ({label})", f"uspto-{label}", label],
+            "processor": "uspto_yield",
+            "raw_data": PROJECT_DIR / "data" / name / "train.csv",
+            "predefined_split": True,
+            "predefined_split_files": {
+                split: PROJECT_DIR / "data" / name / f"{split}.csv"
+                for split in SPLIT_NAMES
+            },
+            "default_split_method": "random",
+            "default_task_axis": "reaction",
+            "categorical_conditions": [],
+            "continuous_conditions": [],
+            "task_fields": ["reaction"],
+            "yield_column": column,
+            "invalid_smiles": "drop",
+        }
+        for name, label, column in [
+            ("uspto_grams", "grams", "calc_yield_above"),
+            ("uspto_subgrams", "subgrams", "calc_yield_below"),
+        ]
+    },
     "suzuki_miyaura_perera": {
         "aliases": ["suzuki", "perera"],
         "processor": "suzuki_perera",
@@ -117,28 +140,6 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         "raw_data": HTE_DIR / "Buchwald–Hartwig_Ahneman.xlsx",
         "sheet_name": "FullCV_01",
         "default_task_axis": "substrate",
-        "task_axes": {
-            "substrate": {
-                "task_fields": ["electrophile", "nucleophile"],
-                "categorical_conditions": ["ligand", "base", "additive"],
-                "task_core_strategy": "reaction",
-            },
-            "additive": {
-                "task_fields": ["additive"],
-                "categorical_conditions": ["electrophile", "ligand", "base"],
-                "task_core_strategy": "identity_smiles",
-            },
-            "ligand": {
-                "task_fields": ["ligand"],
-                "categorical_conditions": ["electrophile", "base", "additive"],
-                "task_core_strategy": "identity_smiles",
-            },
-            "base": {
-                "task_fields": ["base"],
-                "categorical_conditions": ["electrophile", "ligand", "additive"],
-                "task_core_strategy": "identity_smiles",
-            },
-        },
         "categorical_conditions": ["ligand", "base", "additive"],
         "continuous_conditions": [],
         "task_fields": ["electrophile", "nucleophile"],
@@ -208,26 +209,35 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
                 "data.split_method and the deprecated data.task_axis disagree; "
                 "remove task_axis and keep split_method"
             )
-    split_method = str(data.get("split_method", legacy_task_axis or default_task_axis))
+    default_split_method = str(spec.get("default_split_method", default_task_axis))
+    split_method = str(data.get("split_method", legacy_task_axis or default_split_method))
     task_axis = default_task_axis if split_method == "random" else split_method
-    task_axes = spec.get("task_axes", {})
-    if not task_axes and task_axis != default_task_axis:
-        raise KeyError(
-            f"Dataset {dataset} supports data.split_method={default_task_axis!r} or 'random'"
-        )
-    if task_axes and task_axis not in task_axes:
+    # Grouping is independent of the prediction schema and the molecular
+    # representation. A catalyst/ligand task can contain many substrate cores.
+    task_axes = {
+        "substrate": {"task_fields": list(spec["task_fields"])},
+        "reaction": {"task_fields": ["reaction"]},
+        **{name: {"task_fields": [name]} for name in
+           ("catalyst", "ligand", "base", "solvent", "additive", "reagent")},
+    }
+    if task_axis == "task":
+        if not data.get("task_fields"):
+            raise ValueError("data.split_method=task requires nonempty data.task_fields")
+        axis_spec = {"task_fields": list(data["task_fields"])}
+    elif task_axis not in task_axes:
         raise KeyError(
             f"Unknown data.split_method={split_method!r} for {dataset}. "
-            f"Available methods: {sorted([*task_axes, 'random'])}"
+            f"Available methods: {sorted([*task_axes, 'random', 'task'])}"
         )
-    axis_spec = task_axes.get(task_axis, {})
+    else:
+        axis_spec = task_axes[task_axis]
     data["dataset"] = dataset
     data["split_method"] = split_method
     if spec.get("predefined_split", False):
-        if split_method != default_task_axis:
+        if split_method != default_split_method:
             raise ValueError(
                 f"Dataset {dataset} has source-provided train/val/test files and only "
-                f"supports data.split_method={default_task_axis!r}"
+                f"supports data.split_method={default_split_method!r}"
             )
         data["predefined_split"] = True
     else:
@@ -245,10 +255,10 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     )
     if split_method == "random":
         data["use_context"] = False
-        resolved.setdefault("evaluation", {})["finetune"] = False
     else:
-        data.setdefault("use_context", bool(spec.get("use_context", True)))
+        data.setdefault("use_context", True)
     if not data["use_context"]:
+        resolved.setdefault("evaluation", {})["finetune"] = False
         data["context_percentages"] = [0.0]
         data["min_context"] = 0
         resolved.setdefault("training", {})["validation_context_percentages"] = [0.0]
@@ -257,6 +267,9 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     # experiment YAML files continue to work.
     data.pop("task_axis", None)
     data.setdefault("processor", spec["processor"])
+    if "yield_column" in spec:
+        data.setdefault("yield_column", spec["yield_column"])
+        data.setdefault("invalid_smiles", spec["invalid_smiles"])
     data.setdefault("sheet_name", spec.get("sheet_name", 0))
     data.setdefault("columns", copy.deepcopy(COMMON_COLUMN_ALIASES))
     for kind in ("categorical_conditions", "continuous_conditions"):
@@ -264,7 +277,7 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
             data.setdefault(kind, list(resolved["features"][kind]))
     data.setdefault(
         "categorical_conditions",
-        list(axis_spec.get("categorical_conditions", spec["categorical_conditions"])),
+        list(spec["categorical_conditions"]),
     )
     data.setdefault("continuous_conditions", list(spec["continuous_conditions"]))
     data.setdefault("task_fields", list(axis_spec.get("task_fields", spec["task_fields"])))
@@ -276,6 +289,14 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         data["context_percentages"] = [
             100.0 * float(value) for value in data["context_ratios"]
         ]
+    if not data.get("task_fields") or isinstance(data["task_fields"], str):
+        raise ValueError("data.task_fields must be a nonempty list of column names")
+    data.setdefault("context_percentages", [0.0, 5.0, 10.0, 20.0])
+    data.setdefault("min_context", 1)
+    if data["use_context"]:
+        resolved.setdefault("training", {}).setdefault(
+            "validation_context_percentages", list(data["context_percentages"]),
+        )
     paths = resolved.setdefault("paths", {})
     paths.setdefault("raw_data", str(spec["raw_data"]))
     if spec.get("predefined_split_files") is not None:
@@ -649,19 +670,24 @@ def load_reaction_frame(
         frame = _prepare_deoxyfluorination_nielsen(frame, aliases)
     elif config["data"].get("processor") == "reaxys_multicondi_yield":
         frame = _prepare_reaxys_multicondi_yield(frame)
+    elif config["data"].get("processor") == "uspto_yield":
+        from .uspto import prepare_uspto_yield
+        frame = prepare_uspto_yield(frame, config["data"]["yield_column"],
+                                    config["data"]["invalid_smiles"])
 
     task_fields = config["data"].get("task_fields", ["electrophile", "nucleophile"])
     required_semantics = [*task_fields, *config["data"]["categorical_conditions"]]
-    if raw_path.exists() and any(resolve_column(frame.columns, aliases[key]) is None for key in required_semantics):
+    if raw_path.exists() and any(resolve_column(frame.columns, aliases.get(key, [key])) is None for key in required_semantics):
         frame = _merge_raw_metadata(frame, read_table(raw_path, sheet_name=sheet_name), aliases)
 
     resolved: Dict[str, str] = {}
-    for semantic in [
-        "source_row", "reaction", "electrophile", "nucleophile", "alcohol",
+    for semantic in dict.fromkeys([
+        "source_row", "source_id", "reaction", "electrophile", "nucleophile", "alcohol",
         "sulfonyl_fluoride", "product",
         "reagent", "catalyst", "ligand", "base", "solvent", "additive", "yield", "temperature", "time",
-    ]:
-        column = resolve_column(frame.columns, aliases.get(semantic, []))
+        *task_fields,
+    ]):
+        column = resolve_column(frame.columns, aliases.get(semantic, [semantic]))
         if column is not None:
             resolved[semantic] = column
 
@@ -671,6 +697,7 @@ def load_reaction_frame(
             raise KeyError(f"Required semantic column '{semantic}' was not detected. Resolved: {resolved}")
 
     clean = pd.DataFrame(index=frame.index)
+    clean.attrs.update(copy.deepcopy(frame.attrs))
     for semantic, column in resolved.items():
         clean[semantic] = frame[column]
     if "reaction_core" in frame:
@@ -761,7 +788,10 @@ def _substrate_for_label(
 
 
 def infer_reaction_cores(frame: pd.DataFrame) -> Dict[str, str]:
-    """Resolve one structural RXNFP input per configured task.
+    """Resolve legacy task-level RXNFP inputs or Perera substrate cores.
+
+    Modern task datasets use per-row feature-bank cores instead: a group such
+    as a catalyst task need not have a unique substrate/product structure.
 
     Components invariant over the complete dataset (catalyst, water and internal
     standard in this dataset) are removed. Intersections by substrate label then
@@ -868,6 +898,20 @@ class SplitAssignment:
     effective_ratios: List[float]
 
 
+def split_metadata(config: Mapping[str, Any], assignment: SplitAssignment) -> Dict[str, Any]:
+    """Expose the deliberate train/validation reuse when the val ratio is zero."""
+    fallback = (not config["data"].get("predefined_split", False)
+                and assignment.requested_ratios[1] == 0.0)
+    rows = {name: set(indices) for name, indices in assignment.row_indices.items()}
+    return {
+        "validation_source": "training_subset_10_percent" if fallback else "independent_split",
+        "validation_sampling_unit": "row" if config["data"]["split_method"] == "random" else "task",
+        "train_validation_overlap_rows": len(rows["train"] & rows["val"]),
+        "train_test_overlap_rows": len(rows["train"] & rows["test"]),
+        "validation_test_overlap_rows": len(rows["val"] & rows["test"]),
+    }
+
+
 def create_data_split(frame: pd.DataFrame, config: Mapping[str, Any]) -> SplitAssignment:
     """Create an in-memory split; no sidecar JSON is read or written."""
     if config["data"].get("predefined_split", False):
@@ -955,13 +999,15 @@ def extract_raw_split_frames(
     Exported rows are sorted back into original-file order for readability.
     """
     if config["data"].get("predefined_split", False):
-        return {
-            name: read_table(
+        result = {}
+        for name, indices in assignment.row_indices.items():
+            raw = read_table(
                 config["paths"]["predefined_split_files"][name],
                 sheet_name=config["data"].get("sheet_name", 0),
             )
-            for name in SPLIT_NAMES
-        }
+            positions = frame.iloc[indices][PREDEFINED_SOURCE_ROW_COLUMN].to_numpy(np.int64)
+            result[name] = raw.iloc[np.sort(positions)].reset_index(drop=True)
+        return result
 
     raw_path = Path(config["paths"]["raw_data"])
     raw = read_table(raw_path, sheet_name=config["data"].get("sheet_name", 0))
@@ -1145,11 +1191,13 @@ def collate_tasks(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 class ReactionTaskDataModule(pl.LightningDataModule):
-    def __init__(self, config: Mapping[str, Any], rebuild_cache: bool = False, *, allow_legacy_features: bool = False):
+    def __init__(self, config: Mapping[str, Any], rebuild_cache: bool = False, *, allow_legacy_features: bool = False,
+                 preprocessing: Optional[Mapping[str, Any]] = None):
         super().__init__()
         self.config = resolve_dataset_config(config)
         self.rebuild_cache = rebuild_cache
         self.allow_legacy_features = allow_legacy_features
+        self.saved_preprocessing = preprocessing
         self.frame: Optional[pd.DataFrame] = None
         self.resolved_columns: Dict[str, str] = {}
         self.continuous_columns: List[str] = []
@@ -1195,7 +1243,6 @@ class ReactionTaskDataModule(pl.LightningDataModule):
         if self.frame is not None:
             return
         frame, resolved, continuous = load_reaction_frame(self.config)
-        cores = infer_reaction_cores(frame)
         from .features.extract_features import load_feature_caches, prepare_features
         assignment = create_data_split(frame, self.config)
         caches = self.config["paths"].get("embedding_caches", {})
@@ -1209,12 +1256,15 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             and torch.load(cache_path, map_location="cpu", weights_only=False).get("version") == 2
         )
         if legacy:
+            cores = infer_reaction_cores(frame)
             embeddings, row_indices = load_split_embedding_caches(
                 self.config, frame, cores, self.feature_dim, assignment=assignment,
             )
         else:
             payload = prepare_features(self.config, overwrite=self.rebuild_cache)
             embeddings, row_indices = load_feature_caches(self.config, frame, assignment, payload=payload)
+            feature_ids = dict(zip(payload["row_keys"], payload["row_feature_ids"]))
+            row_cores = [payload["reaction_smiles"][feature_ids[key]] for key in frame["__feature_row_key"]]
         self.feature_cache_version = 2 if legacy else CACHE_VERSION
         frame["__feature_row"] = np.arange(len(frame))
         split_frames = {
@@ -1231,10 +1281,14 @@ class ReactionTaskDataModule(pl.LightningDataModule):
         self.vocabs = {
             name: {
                 value: index
-                for index, value in enumerate(sorted(vocabulary_rows[name].unique()))
+                for index, value in enumerate(sorted(set(vocabulary_rows[name].unique()) | {MISSING_CATEGORY}))
             }
             for name in categorical
         }
+        if self.saved_preprocessing is not None:
+            self.vocabs = {name: dict(vocab) for name, vocab in self.saved_preprocessing["vocabs"].items()}
+            if set(self.vocabs) != set(categorical):
+                raise ValueError("Checkpoint condition schema differs from this dataset")
         missing_fallbacks = {
             name: self.vocabs[name].get(MISSING_CATEGORY) for name in categorical
         }
@@ -1270,7 +1324,12 @@ class ReactionTaskDataModule(pl.LightningDataModule):
                 "median": median,
                 "mean": mean,
                 "std": std if std > 1e-12 else 1.0,
+                "min": float(filled.min()), "max": float(filled.max()),
             }
+        if self.saved_preprocessing is not None:
+            if list(continuous) != list(self.saved_preprocessing["continuous_columns"]):
+                raise ValueError("Checkpoint continuous-condition schema differs from this dataset")
+            self.continuous_stats = dict(self.saved_preprocessing["continuous_stats"])
 
         by_split: Dict[str, List[Dict[str, Any]]] = {name: [] for name in SPLIT_NAMES}
         global_task = self.config["data"]["split_method"] == "random"
@@ -1324,17 +1383,27 @@ class ReactionTaskDataModule(pl.LightningDataModule):
                     "row_id": torch.tensor(
                         pd.to_numeric(group["source_row"]).to_numpy(np.int64)
                     ),
-                    "condition_labels": group[categorical]
-                    .astype(str)
-                    .agg(" | ".join, axis=1)
-                    .tolist(),
+                    "condition_labels": (
+                        group[categorical].astype(str).agg(" | ".join, axis=1).tolist()
+                        if categorical else
+                        group["source_id" if "source_id" in group else "reaction"].astype(str).tolist()
+                    ),
                 }
-                if global_task:
-                    task["reaction_cores"] = [
-                        cores[row_task_id] for row_task_id in group["task_id"]
-                    ]
-                else:
-                    task["reaction_core"] = cores[task_id]
+                if "source_id" in group:
+                    task["source_ids"] = group["source_id"].astype(str).tolist()
+                # A random row split is pooled for prediction but recommendation
+                # still has to restrict each query to its fixed reaction core.
+                task["group_ids"] = group["task_id"].astype(str).tolist()
+                task["reaction_cores"] = (
+                    [cores[row_task_id] for row_task_id in group["task_id"]] if legacy else
+                    [row_cores[int(index)] for index in group["__feature_row"]]
+                )
+                task["reaction_ids"] = [
+                    "reaction_" + hashlib.sha1(core.encode()).hexdigest()[:12]
+                    for core in task["reaction_cores"]
+                ]
+                if len(set(task["reaction_cores"])) == 1:
+                    task["reaction_core"] = task["reaction_cores"][0]
                 by_split[split_name].append(task)
 
         self.frame = frame
@@ -1346,6 +1415,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
         }
         self.split_row_counts = {name: len(indices) for name, indices in row_indices.items()}
         self.tasks = by_split
+        self.split_assignment = assignment
 
     def _loader(self, name: str, shuffle: bool) -> DataLoader:
         return DataLoader(
@@ -1392,6 +1462,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             "batch_size": self.batch_size,
             "requested_split_ratios": requested_ratios,
             "effective_split_ratios": effective_ratios,
+            **split_metadata(self.config, self.split_assignment),
             "rows": len(self.frame),
             "tasks": int(len(task_sizes)),
             "task_size": task_sizes.describe().to_dict(),
@@ -1403,20 +1474,28 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             "resolved_columns": self.resolved_columns,
             "continuous_conditions_used": self.continuous_columns,
             "categorical_vocab_sizes": self.vocab_sizes,
+            **({"source_preprocessing": self.frame.attrs["source_preprocessing"]}
+               if "source_preprocessing" in self.frame.attrs else {}),
         }
 
 
 def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) -> Dict[str, Any]:
     config = resolve_dataset_config(config)
     frame, resolved, continuous = load_reaction_frame(config)
-    cores = infer_reaction_cores(frame)
+    from .features.extract_features import build_reaction_inputs
+    records = build_reaction_inputs(frame, config)
+    row_cores = pd.Series([record.smiles for record in records], index=frame.index)
+    cores = {}
+    for task_id, group in frame.groupby("task_id", sort=True):
+        values = row_cores.loc[group.index].unique().tolist()
+        cores[task_id] = values[0] if len(values) == 1 else values
     assignment = create_data_split(frame, config)
     if require_embeddings:
         caches = config["paths"].get("embedding_caches", {})
         path = Path(caches["train"]) if "train" in caches else None
         if (config["data"]["representation"] == "rxnfp" and path is not None and path.is_file()
                 and torch.load(path, map_location="cpu", weights_only=False).get("version") == 2):
-            load_split_embedding_caches(config, frame, cores, int(config["features"]["embedding_dim"]), assignment=assignment)
+            load_split_embedding_caches(config, frame, infer_reaction_cores(frame), int(config["features"]["embedding_dim"]), assignment=assignment)
         else:
             from .features.extract_features import load_feature_caches
             load_feature_caches(config, frame, assignment)
@@ -1430,6 +1509,7 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
         "use_context": bool(config["data"].get("use_context", True)),
         "requested_split_ratios": assignment.requested_ratios,
         "effective_split_ratios": assignment.effective_ratios,
+        **split_metadata(config, assignment),
         "rows": len(frame),
         "tasks": int(len(task_sizes)),
         "task_sizes": task_sizes.describe().to_dict(),
@@ -1448,6 +1528,8 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
         },
         "reaction_cores": cores,
         "embedding_caches_checked": require_embeddings,
+        **({"source_preprocessing": frame.attrs["source_preprocessing"]}
+           if "source_preprocessing" in frame.attrs else {}),
     }
 
 
@@ -1455,7 +1537,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Inspect the HTE data split and prepare current reaction features"
     )
-    parser.add_argument("--config", default="configs/rdnp_random.yaml")
+    parser.add_argument("--config", default="configs/ndp_yield_random.yaml")
     parser.add_argument(
         "--require-embeddings",
         action="store_true",

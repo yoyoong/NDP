@@ -21,7 +21,9 @@ import pandas as pd
 import torch
 import yaml
 
-FEATURES_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "features.yaml"
+from ...util.artifacts import ROOT
+
+DEFAULT_CONFIG = ROOT / "configs" / "ndp_yield_random.yaml"
 METHODS = ("rxnfp", "drfp", "role_aware_morgan")
 CACHE_VERSION = 4
 
@@ -30,8 +32,9 @@ def resolve_feature_config(config):
     result = copy.deepcopy(dict(config))
     # Resolved configs are self-contained, including when evaluating checkpoints.
     if "features" not in result:
-        with FEATURES_CONFIG.open(encoding="utf-8") as handle:
-            result["features"] = yaml.safe_load(handle)
+        # Older input configs omitted features; use the current default template.
+        with DEFAULT_CONFIG.open(encoding="utf-8") as handle:
+            result["features"] = yaml.safe_load(handle)["features"]
     features = result["features"]
     method = result.setdefault("data", {}).setdefault("representation", "rxnfp")
     if method not in METHODS:
@@ -175,7 +178,7 @@ def build_reaction_inputs(frame, config):
     # Perera's public TSV puts substrates, catalysts and conditions on the left.
     # The existing dataset-specific substrate inference isolates the coupling pair.
     if config["data"]["processor"] == "suzuki_perera" and "reaction_core" not in frame:
-        from ..data import infer_reaction_cores
+        from ..dataset import infer_reaction_cores
         substrates = frame.copy()
         substrates["task_id"] = substrates[["electrophile", "nucleophile"]].astype(str).agg(" || ".join, axis=1)
         inferred = infer_reaction_cores(substrates.drop(columns=["task_core"], errors="ignore"))
@@ -220,6 +223,11 @@ def build_reaction_inputs(frame, config):
                     agents.extend([molecule] * max(0, missing))
             if not reactants:
                 raise ValueError("No reactants remain after assigning condition molecules")
+            # Joint generation must not condition on the clean values of the
+            # variables it is supposed to generate. Keep only substrate/product
+            # chemistry in the fixed representation in this mode.
+            if not settings.get("include_conditions", True):
+                agents = []
             records.append(ReactionComponents(tuple(sorted(reactants)), tuple(sorted(agents)), core.products))
         except ValueError as error:
             raise ValueError(f"Reaction row {index}, source_row={row['source_row']}: {error}") from error
@@ -228,7 +236,7 @@ def build_reaction_inputs(frame, config):
         warnings.warn(
             f"{len(unresolved)} condition labels are not SMILES ({examples}). "
             "They remain categorical inputs; molecules already in reaction SMILES are retained. "
-            "To add their molecular structures, set inputs.smiles_mappings in features.yaml.",
+            "To add their molecular structures, set features.inputs.smiles_mappings in the model configuration.",
             stacklevel=2,
         )
     return records
@@ -262,7 +270,7 @@ def generate_features(method, reactions, settings):
 
 def prepare_features(config, *, overwrite=False):
     """Prepare the selected representation as part of data setup, under a lock."""
-    from ..data import load_reaction_frame, resolve_dataset_config
+    from ..dataset import load_reaction_frame, resolve_dataset_config
 
     config = resolve_dataset_config(config)
     # Read all source reactions independently of the current task axis/filter.

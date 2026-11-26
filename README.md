@@ -1,262 +1,318 @@
-# R-DNP：条件残差扩散神经过程
+# Direct / Joint Neural Diffusion Processes for reaction yields
 
-模型只包含条件特征编码、ANP Context Encoder、条件均值预测器和残差 Denoiser。采样支持直接读取 Context，或先用 Context 适应一个临时输出头。模型配置入口为 `configs/rdnp_random.yaml` 和 `configs/rdnp_task.yaml`，特征配置统一在 `configs/features.yaml`。
+本目录已改为直接产率扩散，并支持混合类型的条件—产率联合扩散。原始项目 /home/hongyuyang_cluster/project/NDP 保持不变。
 
+## 目录与入口
 
-## 自动特征准备
-
-直接运行训练即可。`train.py` 根据模型配置中的数据集和 `data.representation`，在训练启动时准备所选反应表征；评估也会检查并更新需要的特征。无需独立提取命令。
-
-`configs/features.yaml` 仅管理编码器参数、条件列选择、分子角色输入、名称到 SMILES 的映射和类别 embedding 维数。数据集、输入路径、划分方式和随机种子来自 `configs/rdnp_random.yaml` 或 `configs/rdnp_task.yaml`；条件列为 `null` 时采用对应数据集/任务的默认角色配置。表征方法直接在模型 YAML 的 `data.representation` 中选择，可取 `rxnfp`、`drfp`、`role_aware_morgan`；特征参数自动从 `configs/features.yaml` 加载。训练保存的配置包含这些参数的快照，恢复和评估时沿用该次运行的设置。
-
-训练默认复用与当前化学输入和参数匹配的有效向量。每次启动都会重新读取源数据并组装完整反应输入；新增反应、底物/条件分子/产物变化或损坏的向量会自动重算，特征参数或缓存格式不匹配时会自动重建。温度、时间和产率变化会重新进入数据处理；分子结构未改变时，指纹可以继续复用。`--rebuild-features` 可在训练中强制重算全部所选特征。特征准备保持 Python、NumPy 和 PyTorch 的随机状态，避免缓存冷热影响模型初始化。
-
-| 方法 | 默认维数 | 定义与实现参考 |
-| --- | ---: | --- |
-| `rxnfp` | 256 | [RXNFP 作者实现](https://github.com/rxn4chemistry/rxnfp)，对完整反应 SMILES 编码 |
-| `drfp` | 2048 | [DRFP 论文](https://doi.org/10.1039/D1DD00006C)、[作者编码器](https://github.com/reymond-group/drfp/blob/main/src/drfp/fingerprint.py)，半径 3、包含整环；反应物与条件合并后对产物做子结构集合对称差 |
-| `role_aware_morgan` | 12294 | [Role-aware Morgan 论文](https://arxiv.org/abs/2609.22167)、[作者 common.py](https://github.com/chinmaymirji/morgan-fp-yield-prediction/blob/main/training_scripts/utils/common.py)，半径 2、2048 维计数指纹、手性、逐分子截断至 50 再 `log1p` |
-
-Morgan 按反应物 R、试剂/条件 M、产物 P 求和后拼接 `[R, M, P, P-R, P-(R+M), abs(P-(R+M))]`，再加入原实现的六个标量：三种角色的组分数量、反应物/试剂存在标志、组分总数。产物支持多个组分。DRFP 接入方式同时参考了作者的 [Ahneman 产率预测预处理](https://github.com/reymond-group/drfp/blob/main/scripts/encoding/encode_buchwald_hartwig_reactions.py) 和 [alchemical_pairs 的应用代码](https://github.com/reymond-group/alchemical_pairs/blob/main/fda_approved.ipynb)。这里只复用表征设计，训练器仍为 R-DNP。
-
-每个实验行使用自己的完整反应特征，包含反应物、可用的 reagent/catalyst/ligand/base/solvent/additive 分子和产物；任务分组不再决定特征输入。Ahneman 从原始底物构造产物，并补入作者预处理中的固定钯催化剂；Perera 从完整反应的左侧分离底物，其余分子保留为条件。原子映射号移除、组分规范化排序；同一分子从反应字符串和条件列重复出现时避免重复加入，输入已有的重复组分保留。
-
-RXNFP 默认使用 `rxnfp.input_format: precursors`，将组分转换为预训练模型使用的 `反应物.条件>>产物`。其词表中没有单独的 `>`，直接使用三段角色字符串会将两个分隔符编码为 `[UNK]`；DRFP 和 Role-aware Morgan 仍接收三段角色输入。该格式设置参与缓存签名，修复后的新训练会自动生成新缓存。已有保存配置缺少此字段时保留原有输入行为，以便复现相应 checkpoint；更改输入格式需要重新训练。
-
-新 RXNFP 包含完整逐行条件，区别于旧实现的任务级反应核心输入；规范化 SMILES 和组分排序也会改变 Transformer 输入。当前条件 embedding 默认为 16 维，旧 task 配置为 64 维。比较新旧方法时应分别控制这些因素，不能将差异视为单纯的代码迁移。
-
-名称或编号无法直接生成分子指纹时保留已有类别 embedding，并给出提示；可在 `inputs.smiles_mappings` 中补充分子结构，例如 `base: {triethylamine: CCN(CC)CC}`。条件列已有 SMILES 或完整反应已携带的分子会保留。温度、时间沿用训练集的插补、标准化，不从验证或测试产率学习特征。产率、任务 ID 和行号不参与指纹计算。
-
-缓存保存在 `data/<dataset>/features/<representation>/<signature>.pt`，按数据集、表征方法和参数签名区分，相同反应去重存储。random/task 划分共用同一特征库；训练按当前 seed、比例、任务分组和筛选条件在内存中选择行。写入时加锁并原子替换；按源行和分子输入对齐，检查参数、维数和有限性。新训练使用完整逐行反应表征；已有 v2 任务核心缓存仅供旧 checkpoint 评估使用。
-
-例如，在 `configs/rdnp_random.yaml` 中设置：
-
-```yaml
-data:
-  representation: drfp  # 也可选 rxnfp 或 role_aware_morgan
-  dataset: buchwald_hartwig_ahneman
-  split_method: random
+```text
+train.py                         训练命令行入口
+evaluate.py                      评估、导出指标和图片的入口
+recommend.py                     条件生成与推荐入口
+src/
+  models/                        模型、注意力、扩散及 Context 微调
+  data/
+    dataset.py                   数据读取、预处理、任务划分与 DataModule
+    uspto.py                     USPTO grams/subgrams 的分词 SMILES 和产率适配
+    features/                    RXNFP、DRFP、Morgan 和特征缓存
+  metrics/
+    regression.py                R²、误差及不确定性指标
+    reporting.py                 重复预测汇总和评估图片
+  util/                          配置读写、随机种子、路径、文件命名和 CUDA 启动配置
+  workflow.py                    配置/数据/模型加载、训练 epoch、验证和采样评估
+tests/
+  test_*.py                      回归测试
+  ablate.py                      可恢复的消融实验
+  benchmark_finetune.py           Context 微调对照
+  benchmark_inverse.py            条件生成基准
+  diagnose_context.py            Context 使用情况诊断
+  audit_rdnp_gap.py               与原 RDNP 的差异检查
+  validate_synthetic.py           合成任务验证
+  verify_refactor.py              本次目录迁移的数值一致性检查
+  validate_uspto.py               USPTO 全量数据检查与真实样本训练/推理检查
+  ablation_tools/                已保存 Perera 消融的选型、报告、绘图及兼容性工具
 ```
 
-然后直接训练和评估：
+原 runtime.py、training.py、evaluation.py 和 workflow.py 的公共流程已合并至 `src/workflow.py`；它同时服务训练和推理。根目录保留三个命令行入口，指标与绘图实现在 `src/metrics`。公共流程不导入命令行脚本，训练验证与独立评估共享采样协议及重复预测汇总。
 
-```bash
-python train.py --config configs/rdnp_random.yaml --gpu 0
+诊断工具同时支持文件路径和模块方式，例如 `python tests/ablate.py --help`、`python -m tests.ablate --help`。`src/util/__init__.py` 保持轻量，CUDA 启动设置先于 PyTorch 导入执行。运行全部测试：
 
-# 首次运行保存的配置；后续版本使用终端输出的实际 config-vN.yaml
-python evaluate.py --config checkpoints/buchwald_hartwig_ahneman/random/config.yaml --gpu 0
-```
+    python -m unittest discover -s tests -t . -v
 
-checkpoint 和评估结果按数据集/任务类型保存到 `checkpoints/<dataset>/<split_method>/`、`outputs/<dataset>/<split_method>/`。更换表征方法继续使用这两个目录，新训练通过 `-v1`、`-v2` 等文件名后缀区分。评估使用该次训练保存的配置，特征选择和实际 checkpoint 会随配置一起恢复。
+数据检查入口仍为 `python -m src.data --config configs/ndp_yield_task.yaml`。已保存的检查点、特征缓存和实验结果沿用原路径；`outputs` 中的历史源码快照用于追溯，实际可执行实验工具统一位于 `tests`。
 
-有 Context 的任务划分使用 `configs/rdnp_task.yaml`，目录同样按其中的 `data.dataset` 和 `data.split_method` 生成。CPU 运行将 `--gpu 0` 改为 `--cpu`。
+## 两种模式
 
-## 模型与损失
+| 配置 | 扩散对象 | 划分与查询 |
+|---|---|---|
+| configs/ndp_yield_random.yaml | 产率 y | 随机划分；给定完整条件 x，生成产率样本，关闭 Context |
+| configs/ndp_yield_task.yaml | 产率 y | 任务划分；使用同一任务的少量 Context 实验预测产率 |
+| configs/ndp_joint.yaml | 类别条件、连续条件、产率 | 仅任务划分；前向预测、给定目标产率生成条件、联合生成 (x,y) |
 
-产率在数据处理中统一为 `[0,1]`，连续反应条件使用训练集统计量标准化。分类条件使用 embedding，与反应特征和连续条件拼接为 `X`。
+configs 目录仅保留这三个 YAML。每个配置包含完整的 features 设置，无需加载独立特征配置文件；列表统一写为行内形式，例如 split_ratios: [0.7, 0.15, 0.15]。训练保存的 config.yaml 也使用相同列表格式。
 
-\[
-H_C=E_\phi(X_C,Y_C),\qquad \mu_T=g_\phi(X_T,H_C)
-\]
+两个 task 配置默认按底物划分，可修改 data.split_method 为 catalyst 等任务分组；联合扩散的新训练会拒绝 random 划分，包括命令行 --mode joint 覆盖。已保存的历史 joint/random 模型仍可读取和评价。
 
-Context Encoder 对 `(X_C,Y_C)` 编码并进行 Self-Attention；Mean Predictor 以 `X_T` 为 query，对 `H_C` 进行 Cross-Attention。Context 为空时跳过 Cross-Attention，使用同一个预测头给出无观测预测。均值预测头不使用 Target Self-Attention。
+旧的 mean/residual/joint 训练阶段已移除；这里的 joint 指 x、y 联合扩散。
 
-\[
-\Delta_0=Y_T-\operatorname{stopgrad}(\mu_T),\qquad
-\Delta_t=\sqrt{\bar\alpha_t}\Delta_0+\sqrt{1-\bar\alpha_t}\epsilon
-\]
+没有独立均值预测器，没有 y-mu 残差构造，也没有采样结束后的均值重居中。默认输出头直接估计干净的标准化产率/连续条件（x0 参数化），经反向扩散恢复样本；也支持 epsilon 和 v 参数化。最终产率样本的均值是点预测。
 
-Denoiser 输入 `Delta_t, t, X_T, H_C, stopgrad(mu_T)`，保留 Target Self-Attention 和 Context Cross-Attention。默认 `prediction_type: v` 只改变同一个输出头的数值参数化：
+## 环境及训练
 
-\[
-\hat\epsilon=\sqrt{1-\bar\alpha_t}\Delta_t+\sqrt{\bar\alpha_t}v_\theta,
-\qquad
-\hat\Delta_0=\sqrt{\bar\alpha_t}\Delta_t-\sqrt{1-\bar\alpha_t}v_\theta.
-\]
+当前机器可直接使用：
 
-这使恢复残差时不再除以接近零的 `sqrt(alpha_bar)`。训练仍计算下面的 **epsilon MSE**，不是另加一项 v MSE；两者关系是 `epsilon_MSE = alpha_bar * v_MSE`。`prediction_type: epsilon` 用于复核旧的直接噪声预测 checkpoint；加载旧权重时缺省保持 epsilon，不会悄悄改变其含义。
+    conda activate test
+    cd /home/hongyuyang_cluster/project/Test/NDP
 
-\[
-\mathcal L=\lambda_{mean}\operatorname{MSE}(\mu_T,Y_T)
-+\lambda_{diff}\operatorname{MSE}(\hat\epsilon,\epsilon)
-\]
+依赖见 requirements.txt。data.representation 可选 RXNFP、DRFP、Role-aware Morgan；当前三个模板都使用 DRFP，task 产率配置经 Perera/substrate 消融选择，使用完整反应特征（include_conditions: true）。joint 必须设置 features.inputs.include_conditions: false，不能让待生成条件进入固定指纹。yield 模式的 x 全部已观测，可以合法使用完整反应指纹；修改特征设置后需要重新训练并使用新的特征缓存，不能直接配合旧检查点推理。
 
-各项 MSE 都对当前任务的未观测 Target 取平均，然后对 batch 中的任务取平均。`mean_loss` 是归一化产率误差，`diffusion_loss` 是标准高斯噪声误差，数值尺度不同是正常的。日志记录未加权分项，`loss` 使用配置中的权重。
+训练从 train 数据更新参数，按 val 选择 EMA checkpoint；validation 比例非零时 val 独立划分，为零时按下述规则复用训练子集。不使用 test 选模型：
 
-当前 `mean_loss_weight: 10`、`diffusion_loss_weight: 1`，联合训练总损失为 `10 * mean_loss + diffusion_loss`。扩散训练以 `Y_T - mu.detach()` 为残差，以同一个停止梯度的均值为条件。
+    python train.py --config configs/ndp_yield_random.yaml --gpu 2 --run-name my-yield-random
+    python train.py --config configs/ndp_yield_task.yaml --gpu 2 --run-name my-yield-task
+    python train.py --config configs/ndp_joint.yaml --gpu 2 --run-name my-joint
 
-没有残差缩放、产率居中、残差适配器、kernel ridge、先验辅助损失、Context inpainting、样本重居中或模型混合。输出头适应仅在采样时按 `finetune` 开关执行，临时复制现有输出头，没有增加持久网络层或参数。训练没有输出头适应内循环或指导损失；已有简化架构 checkpoint 的权重仍可加载，保存配置中的旧指导参数会被忽略。
+training.max_epochs 控制训练总轮数，training.check_val_every_n_epoch 控制每隔多少轮验证，与原项目同名；最后一轮总会验证。当前分别为：random 产率 500 轮/每 25 轮验证，task 产率 100 轮/每 100 轮验证，joint 1500 轮/每 50 轮验证。task 的 100 轮来自本次最多 600 轮训练中的验证集选择，不能直接推广为其他数据集的最佳轮数。旧配置中的 validate_every_n_epochs 仍可读取。
 
-`model.context_y_scale: 64` 只放大 Context Encoder 输入的产率通道，使一个标量标签能与数百个 X 特征竞争；不改变产率、残差和损失的单位。`training.task_shift_std` 默认设为 `0.0`，保持实测产率不变。设为正数时，有 Context 的 mean/joint 训练 episode 会为同一任务全部产率加同一个随机偏移并限制到物理边界，Context 和 Target 始终使用一致标签；零 Context、冻结的 residual 阶段及验证/测试均不施加偏移。此增强会改变任务响应分布，不能仅凭“鼓励使用 Context”就认为它必然有益。Perera substrate 的对照中，关闭原有 `0.15` 偏移并按实际 fine-tune 方式选择 checkpoint 后，验证平均 R² 优于原模型。
+训练与验证在同一行动态刷新进度条，显示 epoch、当前批次、train/loss、val/r2 和最佳 R²，不逐轮打印日志。training.enable_progress_bar: false 可关闭进度条。training.patience 按验证次数计算早停，默认 50；null 关闭早停。模型选择仍使用 EMA 模型的验证 R²。
 
-## 训练
+日志沿用原项目的 logging.wandb 配置，默认 enabled: false；关闭时不生成本地训练日志文件。需要 W&B 时设为 true，可设置 project、name、mode 等字段；--no-wandb 强制关闭。training.log_every_n_steps 控制记录频率。
 
-在项目目录、已安装 `requirements.txt` 依赖的环境中运行：
+random 的一个 epoch 会打乱并遍历所有训练行，按 max_target_points 分块；task 的一个 epoch 会打乱并遍历所有训练任务，每个任务随机抽取一次互斥的 Context/Target episode。task_batch_size 控制一次更新累积多少个行块或任务 episode；尾批保留。任务中的 Target 仍限制为 max_target_points，并非每轮遍历该任务的全部实验。
 
-```bash
-python train.py --config configs/rdnp_random.yaml --stage joint --max-epochs 500 --gpu 0
-```
+--max-epochs（也可写 --epochs）覆盖训练总轮数；--cpu 使用 CPU。--fast-dev-run 只运行一个截断的 epoch，最多两次更新后验证，并关闭 W&B。--rebuild-features 强制重新生成特征；--init-checkpoint 使用兼容的直接扩散权重初始化新运行。diffusion.steps 是扩散时间步数，与训练 epoch 独立。
 
-训练启动时自动检查并准备当前特征，缓存可供多次训练复用。`suzuki_miyaura_perera` 按底物组成任务使用 `split_method: substrate`；`random` 按行划分，再把每个 split 组织成一个全局任务。`random` 的训练、验证和评估始终使用 K=0，忽略 `use_context: true`、`context_percentages`、`validation_context_percentages` 和 `min_context`；全部行作为 Target。只有按任务划分时才可使用 Context，并遵循 `use_context` 配置。
+恢复时传入对应运行保存的配置；--max-epochs 包含已经完成的轮数：
 
-训练伪代码：
+    python train.py --config checkpoints/buchwald_hartwig_ahneman/substrate/config-my-joint.yaml \
+      --resume --max-epochs 2000 --gpu 2
 
-```python
-for task in training_tasks:
-    percentage = random_choice(data.context_percentages)
-    C, T = random_disjoint_context_and_remaining_targets(task, percentage)
-    Y = task.y
-    if stage != "residual" and len(C):
-        Y = clip(Y + normal(0, task_shift_std), 0, 1)  # 仅训练 episode
-    H_C = context_encoder(X[C], Y[C]) if len(C) else None
-    mu = mean_predictor(X[T], H_C)
-    mean_loss = mse(mu, Y[T])
-    if stage != "mean":
-        delta0 = Y[T] - mu.detach()
-        t, epsilon = random_timestep(), randn_like(delta0)
-        delta_t = sqrt(alpha_bar[t]) * delta0 + sqrt(1 - alpha_bar[t]) * epsilon
-        head = denoiser(delta_t, t, X[T], H_C, mu.detach())
-        delta_hat, epsilon_hat = diffusion.model_predictions(delta_t, t, head)
-        diffusion_loss = mse(epsilon_hat, epsilon)
-    optimize(active_mean_loss + active_diffusion_loss)  # 按阶段选择并加权
-```
+权重直接保存在 checkpoints/<dataset>/<split_method>/，--run-name my-joint 对应 best-my-joint.ckpt、last-my-joint.ckpt、config-my-joint.yaml、best-my-joint.yaml。无名称时使用 best.ckpt 等基础名称，已占用则自动使用 -v1、-v2；显式同名运行禁止覆盖。--output-dir 和 --checkpoint-dir 可覆盖各自目录。评估结果、推荐结果和数据摘要使用固定名称，新结果直接覆盖同一输出目录中的同名文件；检查点和训练配置仍保留版本管理。
 
-保留三个训练阶段：
+每次验证保存 last 权重，分数提高时保存 EMA best 权重。last 记录 epoch、累计 step、优化器、EMA、随机状态、早停计数和启用时的 W&B run ID，恢复后继续计数。数据摘要和 preprocessing 元数据保存在输出目录，默认不写 history.json 或 CSV 训练日志。旧目录式运行仍可使用保存的配置和 --resume 恢复，也支持 --resume /path/to/last.ckpt 显式路径。历史 step 配置仍可评价，继续训练需改用 epoch 字段；旧直接扩散 checkpoint 没有 epoch 记录时保留累计 step，从 epoch 0 开始新阶段计数。旧残差权重不能用于当前模型。
 
-| 阶段 | 更新模块 | 训练目标 | 验证预测 |
+所有 CLI 的 checkpoint、输出及特征缓存写入路径必须位于本项目目录。原始数据集只读。
+
+## 数据划分与少量 Context
+
+### USPTO grams / subgrams
+
+支持 `data.dataset: uspto_grams` 和 `data.dataset: uspto_subgrams`，也接受 `USPTO (grams)`、`USPTO (subgrams)` 名称。使用 `configs/ndp_yield_random.yaml`，只需把其中的 `data.dataset` 改成对应名称，其余特征与训练设置仍可自行调整，无需增加配置模板。
+
+| 数据集 | 原始目录（本项目 data 下） | 产率列（原值为百分数） | train / val / test 行数 |
 |---|---|---|---|
-| `mean` | Condition Encoder、Context Encoder、Mean Predictor | 加权 mean MSE | 基础均值 |
-| `residual` | Denoiser | 加权 epsilon MSE | 完整生成样本的均值 |
-| `joint` | 全部模块 | 两项加权 MSE，扩散均值 detach | 完整生成样本的均值 |
+| uspto_grams | uspto_grams | calc_yield_above | 118571 / 39524 / 39524 |
+| uspto_subgrams | uspto_subgrams | calc_yield_below | 181224 / 60408 / 60408 |
 
-`residual` 阶段会同时冻结均值相关模块的参数并关闭其 dropout。联合训练中，扩散仍可通过 `X_T` 和 `H_C` 更新共享编码器；不会沿残差构造或基础均值条件反向更新 Mean Predictor。
+两个数据集均沿用原项目的预划分文件加载流程，直接使用各自目录的 `train.csv`、`val.csv`、`test.csv`，不会再次随机划分。`split_method` 使用 `random`，关闭 Context 和微调；`split_ratios` 在这两个数据集上不起作用，即使 validation 配为 0，也使用已有的独立 `val.csv`。文件内的 `random_split`、`time_split` 列属于元数据，不覆盖文件划分。需要替换来源时可显式设置 `paths.predefined_split_files` 的 train、val、test 路径。
 
-建议先分阶段训练，确认均值预测器后再训练残差。新运行使用独立后缀，保留旧失败运行用于比较：
+适配器去掉 `tokenized_reactants_inputs` 中的分词空格，与 `products`（缺少该列时使用 `tokenized_products_inputs`）组成完整反应 SMILES。产率始终除以 100，例如 0.8% 对应 0.008；`mass_norm_above/below`、另一列产率和专利元数据不进入模型。原始字符串编号保存在 `source_id`，内部使用跨三个文件唯一的整数 `source_row`。
 
-```bash
-python train.py --config configs/rdnp_random.yaml --stage mean --run-name repair-mean --max-epochs 300 --gpu 0
-python train.py --config configs/rdnp_random.yaml --stage residual --run-name repair-residual \
-  --init-checkpoint checkpoints/suzuki_miyaura_perera/substrate/best-repair-mean.ckpt \
-  --max-epochs 500 --gpu 0
-```
+原始表中存在少量 RDKit 无法解析的 SMILES。默认 `data.invalid_smiles: drop`，跳过对应实验、发出提示，并在训练输出的 `data_summary.json` 中通过 `source_preprocessing` 记录分集合数量和全部被排除的原始编号；不修改原始 CSV，不重新编号其余实验，也不改动它们的集合归属。设置 `data.invalid_smiles: error` 可在发现坏样本时立即报错。上表为原始行数，实际训练行数以数据摘要为准。
 
-也可使用原命令 `--stage joint` 同时训练两项损失。新训练直接复用 `evaluation.finetune/finetune_steps/finetune_lr` 执行验证并选择 checkpoint，避免用未适应的验证分数选择部署时需要适应的模型。临时输出头只用于验证预测，不参与训练梯度或更新全局参数；没有这些设置的旧 checkpoint 保持原有验证行为。修改验证适应设置后应开始新运行，避免将历史验证分数与新的口径混用。
+这些表没有单独标注催化剂、碱、溶剂、温度等条件字段；反应物混合物作为已观测的分子输入保留。目前支持直接扩散预测产率，不支持用这两个表直接训练条件联合生成或按催化剂等字段划分，需先补齐相应的条件标注。RXNFP、DRFP 和 Morgan 沿用公共特征流程；第一次训练会自动生成完整数据集的特征缓存。
 
-开始新训练默认保留已有文件，并自动使用 `-v1`、`-v2` 等文件名后缀。`--run-name` 指定后缀且禁止覆盖已有同名运行。恢复训练使用对应运行保存的配置和 `last` checkpoint：
+可运行 `python -m tests.validate_uspto` 检查全部原始行的标签、编号、划分和 SMILES，并从每个文件抽取少量真实样本验证特征生成、梯度更新、检查点加载和推理。输出位于 `outputs/validation/uspto`；该检查仅验证流程，不代表模型预测性能，完整训练仍通过 `train.py` 启动。
 
-```bash
-python train.py --config checkpoints/suzuki_miyaura_perera/substrate/config.yaml \
-  --resume --max-epochs 1000 --gpu 0
-```
+### 常规任务划分
 
-`--fast-dev-run` 用于单 batch 检查，不保存 checkpoint；`--rebuild-features` 可强制重算当前训练表征，默认自动更新需要变化的特征。不要用旧保存配置恢复失败运行来代替新配置训练；`--resume` 不允许改变输出参数化或 Context 输入尺度。用 `--init-checkpoint` 迁移 epsilon 到 v 时会保留均值、重置 Denoiser，防止把同形状权重误当成另一种物理含义；改变输入尺度时会同时调整第一层标签列以保持初始化函数。
+data.split_method 支持 random、substrate、reaction、catalyst、ligand、base、solvent、additive、reagent、task。
+所选分组列必须存在于数据中。分组方式不再改变模型要预测的条件列，也不改变逐行分子结构输入。
 
-## 采样与评价
+- random：按实验行划分，始终关闭 Context。
+- 其他方式：按完整任务划分；正常 train/val/test 的任务互不重叠。默认启用 Context，也可以显式设置 use_context: false。
+- task：按 data.task_fields 指定的一列或多列组合分组，例如 task_fields: [catalyst, base]。
 
-在实际传给评估入口的配置中设置：
+按催化剂划分时，修改 configs/ndp_yield_task.yaml 或 configs/ndp_joint.yaml 中相应字段：
+
+    data:
+      dataset: buchwald_hartwig_rinehart
+      split_method: catalyst
+      split_ratios: [0.7, 0.0, 0.3]
+      use_context: true
+      context_percentages: [0, 5, 10, 20]
+      min_context: 1
+
+    training:
+      validation_context_percentages: [0, 5, 10, 20]
+
+context_percentages 是一个任务内作为已观测监督的实验比例。训练 episode 先抽取 (x_C,y_C)，再预测与其互斥的 Target；验证和测试也只向模型提供所选 Context 的真实产率，不读取未知 Target 的产率。可以直接通过 model.sample_task(task, context_indices, target_indices, ...) 指定少量已有实验。
+同一催化剂任务可以包含多个不同底物/产物；这些实验各自保留完整的固定反应结构。
+
+### 推理时用 Context 做 finetune
+
+task 产率配置和 joint 配置默认开启 evaluation.finetune；random 和 use_context: false 强制关闭。
+新配置使用 model.yield_head: mlp，产率头为 Linear(hidden,hidden) → GELU → Linear(hidden,1)。hidden=128 时，与原 RDNP 的适应 MLP 一样有 16,641 个参数。它直接预测扩散状态中的产率分量，与连续条件/类别输出头独立，没有额外均值或残差分支。流程为：
+
+1. 每个任务、每组 Context 单独复制模型，冻结结构编码器、注意力、连续条件输出和类别输出。
+2. 只读取 Context 的真实产率，按 finetune_objective 缓存冻结特征，再用检查点对应的 x0 / epsilon / v 目标更新整个两层产率 MLP。denoising 使用 16 个分层时间的 q(y_C) 特征；trajectory 使用从随机噪声对 Context 条件运行反向扩散得到的各步特征；prediction 只使用该轨迹最后一步的特征。后两种不会把真实 Context 产率作为查询的初始带噪输入。
+3. 用这个临时模型对未知 Target 做完整反向扩散；整组 Context 只适应一次，再分批生成样本。原始权重、梯度、训练模式和随机状态不因适应而改变。Context 为空时直接跳过。
+
+可以选择朝预训练 MLP 参数的 L2 约束，损失加上 `finetune_prior_strength * (hidden_dim + 1) / context_size * ||head - pretrained_head||²`，0 关闭。本次 Perera task 配置经过独立验证，选用以下设置；joint 保留 100 步、0.001 学习率、0 先验的 trajectory 设置，需要单独验证。
 
 ```yaml
 evaluation:
   finetune: true
   finetune_steps: 100
   finetune_lr: 0.001
+  finetune_prior_strength: 0.001
+  finetune_objective: denoising
 ```
 
-`split_method: random` 时，配置解析始终强制 `evaluation.finetune: false`，无论配置或旧 checkpoint 是否启用；验证、评估日志和 metadata 均使用实际关闭后的设置。只有按任务划分时，`finetune: true` 才会启用适应，设为 `false` 或省略该字段则保持不更新参数的推理。`finetune_steps` 控制临时输出头的 Adam 更新步数，`finetune_lr` 是其学习率，与 `training.lr` 独立。只需保留这三个采样配置。旧的 `config-v5.yaml` 等保存配置没有新字段时默认关闭，要修改实际使用的那份配置，或用新配置显式指定已有 checkpoint：
+这里的 finetune_steps 是推理时局部优化器的更新次数，与 training.max_epochs 独立。训练验证和独立测试均读取这些参数，EMA 权重被冻结时也可以适应；Target 标签只在预测结束后计算指标。training.validation_draws 控制验证的 Context 抽样次数，当前 task 为 5。此功能适用于 yield 和 joint 模型的前向产率查询。recommend.py 也使用适应后的产率头给候选条件评分；连续条件和类别输出头保持冻结。
 
-```bash
-python evaluate.py --config configs/rdnp_random.yaml \
-  --checkpoint checkpoints/suzuki_miyaura_perera/substrate/best-v5.ckpt --gpu 0
-```
+旧线性头检查点仍可加载，缺少 model.yield_head 时按旧结构恢复，保留其原线性适应方式；它不会自动获得新 MLP。新 MLP 和完整反应特征需要重训。旧运行配置没有 finetune 字段时保持关闭，可显式开启并指定独立输出目录，保留已有结果：
 
-适应全部位于 `model.sample_task()` 调用的模型内部：每组 Context/Target 只复制并适应一次 `mean_predictor.output`，仅拟合 `Y_C`，关闭特征 dropout，不读取 `Y_T`。适应后的均值同时作为 Denoiser 条件和最终产率重建的基础，所有样本块和反向扩散时间步共用它。零 Context 自动跳过适应；调用结束后丢弃临时副本，不改变全局权重、已有梯度、冻结标志或训练模式。支持外部 `torch.no_grad()` 和 `torch.inference_mode()` 调用。
+    python evaluate.py \
+      --config checkpoints/suzuki_miyaura_perera/substrate/config.yaml \
+      --finetune --finetune-steps 100 --finetune-lr 0.001 \
+      --output-dir outputs/suzuki_miyaura_perera/substrate/finetune-eval --gpu 2
 
-直接调用模型时，同样通过采样参数开启：
+`--no-finetune` 关闭适应；`--finetune-prior-strength` 可覆盖约束强度；`--finetune-objective denoising` 使用传统 q(y_true) 去噪适应做对照。recommend.py 支持相同参数，Context 仍通过 --context-rows 指定已观测实验行。
+直接调用时传入 `model.sample_task(task, context_indices, target_indices, num_samples=32, finetune=True)`。
+未显式传入的微调步数、学习率、先验和目标从检查点 evaluation_cfg 恢复；命令行参数或 API 显式参数可覆盖。
 
-```python
-samples = model.sample_task(
-    task, context_indices, target_indices,
-    num_samples=50, sample_batch_size=10,
-    finetune=True, finetune_steps=100, finetune_lr=0.001,
-)
-```
+本次已重训并导出的 Perera task 模型使用以下保存配置；线性头的历史配置和检查点仍保留：
 
-评估入口只传递设置并记录 metadata，不负责拟合输出头，也不会用点预测替换样本均值。内部通过 `return_base_mean=True` 同时取得本次采样使用的基础均值，`base_R2` 因而在开启适应时评价 `mu_FT`；默认模型采样 API 仍只返回 `[S, N_T]` 的样本张量。
+    python evaluate.py \
+      --config checkpoints/suzuki_miyaura_perera/substrate/ablation/config.yaml --gpu 2
 
-```python
-H_C = context_encoder(X_C, Y_C)
-mu = mean_predictor(X_T, H_C)
-if finetune and len(X_C):
-    mu = adapt_local_output_head_on_context(X_C, Y_C, X_T, H_C)
-for draw in range(num_samples):
-    delta = randn(num_targets, 1)
-    delta = reverse_diffusion(delta, X_T, H_C, mu)
-    sample[draw] = clip(mu + delta, 0, 1) # 仅在恢复产率后处理边界
-prediction = sample.mean(axis=0)
-uncertainty = sample.std(axis=0)
-```
+该运行的产率头有 16,641 个可适应参数，纯产率模式关闭带噪辅助 Context，以保持 Context 与 Target 查询特征的批次行为一致。训练每任务最多监督 384 条 Target、Context 上限 16；该上限仅控制训练 episode，不限制推理时的 Context 数量。训练对照还支持 training.terminal_yield_loss_weight，在同一个去噪器上额外加权最高噪声步的产率损失，默认 0；本次选中模型未启用此项。它不创建独立均值或残差分支。
 
-`finetune: true` 可以用于已有 joint/residual checkpoint，但原有 Denoiser 是以未适应的基础均值和残差训练的；此开关不会自动重训扩散或保证适应后的完整生成 R²。采样使用 `mu_FT` 作为条件并重新生成残差，不进行样本重居中；均值、方差、区间和正式 R² 始终来自同一批最终样本，不能把 `base_R2` 当作完整生成性能。
+可用 tests/benchmark_finetune.py 在相同检查点、相同 Context/Target 划分及采样种子下做开关对照；先用 val 选择参数，再固定参数评价 test。例如：
 
-默认使用 1000 个线性扩散时间步，终点 `alpha_bar` 约为 `4e-5`，与标准高斯初始化相匹配；DDIM 反向过程只走 100 步。`ddim_eta: 0` 使用确定性 DDIM 更新，每次初始化的噪声仍不同；`eta: 1` 且走全部时间步时为 DDPM 后验采样。残差反向过程不裁剪。
+    python tests/benchmark_finetune.py \
+      --config checkpoints/suzuki_miyaura_perera/substrate/config.yaml \
+      --split val --repeats 3 --output-dir outputs/validation/finetune/val-new --gpu 2
 
-直接联合训练后的评估：
+finetune 不能保证每个任务和每次 Context 抽样均改善，也不能单独解决预测区间过窄的问题。应根据独立验证集决定是否开启及约束强度。
 
-```bash
-python evaluate.py --config checkpoints/suzuki_miyaura_perera/substrate/config.yaml --gpu 0
-```
+split_ratios 的 validation 为 0 时：
 
-分阶段训练后的评估：
+1. 先按给定比例划分 train 和 test，训练集合保留不变。
+2. random 模式从训练行中随机抽取 10% 作 validation；任务模式从训练任务中随机抽取 10%，保留完整任务。
+3. 数量按 round 取整，至少一个抽样单位；任务大小不同时，验证实验行数不一定恰好等于训练行数的 10%。抽样由 seed 固定。
+4. validation 与 train 重叠，test 仍独立。验证分数不是独立泛化评价；需要独立验证时设置非零 validation 比例。
 
-```bash
-python evaluate.py --config checkpoints/suzuki_miyaura_perera/substrate/config-repair-residual.yaml --gpu 0
-```
+例如 [0.7,0,0.3] 的名义比例记录为 train=0.7、validation=0.07、test=0.3，三者相加超过 1 是因为复用了训练数据。
+data_summary.json 会记录 validation_source、validation_sampling_unit、实际行数及集合重叠行数。
 
-也可通过 `--checkpoint`、`--output-dir`、`--num-samples`、`--sampling-steps` 覆盖对应评估参数。评估入口自动识别 checkpoint 的训练阶段：`joint/residual` 评价完整生成结果；`mean` 直接评价均值预测器，不调用未训练的扩散模型，同样支持 `evaluation.finetune`。例如：
+## 评估输出与图片
 
-```bash
-python evaluate.py --config checkpoints/suzuki_miyaura_perera/substrate/config-repair-mean.yaml --gpu 0
-```
+evaluate.py 按原项目的口径输出：先按任务、Context 比例和实验 row_id 合并各次重复的预测，对可用重复的预测均值再取平均，然后重新计算 R²、MAE、RMSE 等指标。不会直接把 n 次的 R² 取平均作为主结果。每次重复内部的 Context 抽样、固定 Target、随机种子、微调和反向扩散保持原流程。
 
-mean 阶段仍生成 CSV、图片和 metadata，`R2 = base_R2`，最终点预测统一限制在 `[0,1]`，不裁剪训练中的均值或扩散残差。每组 Context 只有一次确定性预测，`num_samples` 和 `sampling_steps` 不生效；metadata 记录实际 `num_samples: 1`、`sampling_steps: 0` 和 `prediction_mode: mean_only`。单次 Context 的方差为零；离线汇总多个 Context 重复后，标准差和区间反映 Context 选择造成的预测差异，不能作为学到的扩散不确定性。评估输出仍直接覆盖同名文件。
+    python evaluate.py \
+      --config checkpoints/suzuki_miyaura_perera/substrate/ablation/config.yaml \
+      --repeats 5 --gpu 2
 
-验证与评估共用 `src/evaluation.py`。`random` 始终仅使用 `[0]`，包括加载保存了非零 Context 比例的旧 checkpoint；不会抽取 Context 或进行基于 Context 的微调。按任务划分且启用 Context 时，使用 checkpoint 保存的 `validation_context_percentages`，例如 `[0, 1.25, 2.5, 5, 10, 20]`：
+`--repeats` 覆盖 evaluation.repeats；不指定时读取配置。当前消融导出配置的 repeats 为 5、num_samples 为 32。不同重复的 Target 可以不同，因此每个实验只合并它实际作为 Target 时得到的预测；predictions.csv 的 n_repeats 记录实际合并次数。所有 Context 档位在同一次重复内仍共享最大 Context 的补集作为 Target。
 
-1. 每个任务、每次重复先固定一个随机排列，各档 Context 使用嵌套前缀。`K=round(N*p/100)`，正比例至少 `min_context` 个点，0% 始终为零。
-2. 各档均评价最大 Context 集合之外的同一批 Target，保证未知点集合可比；每次重复保留自己的条件预测分布。实际部署可查询任何未观测条件，不受这套评分划分限制。
-3. 训练验证每个任务、每档比例、每次重复分别计算 R²，再等权平均，**0% 和 1.25% 均纳入验证均值**。离线评估按任务、Context 比例和 `row_id` 对齐，将同一条件在可用重复中的预测取平均，再计算该任务/比例的 MAE、RMSE、R² 和基础均值指标；任务间分别汇总。Target 在某次重复中不存在时，不补零，也不纳入该点的重复计数。
-4. checkpoint 固定按 `val/r2` 最大化选取，EarlyStopping 也监控该指标。`patience` 是验证检查次数。
-5. mean 阶段验证基础均值，residual/joint 阶段验证完整生成结果。离线评估与验证的默认采样次数不同，因此分数会有 Monte Carlo 差异。
+评估文件名不附加运行名或 -v1、-v2 后缀，例如所有运行均写 metrics_summary.csv，并直接覆盖同一输出目录中的旧文件。验证集评估放在 val 子目录。文件包括：
 
-离线评估将每个条件在各可用 Context 重复下的最终产率样本合并成等权经验混合分布，其均值恰好是各次预测均值的平均。MAE、RMSE、R²、标准差、经验区间、覆盖率、区间宽度和高斯近似 NLL 均来自该混合分布。标准差同时包含单次采样变化和不同 Context 预测之间的变化；`variance_floor` 仅用于 NLL 数值稳定，不改写样本方差或区间。每个条件实际参与的重复数保存在 `predictions.csv` 的 `n_repeats` 中。
+- metrics_by_task_context.csv：逐任务、逐 Context、逐次重复的原始指标。
+- metrics_summary.csv：合并重复预测后重新计算的每任务、每 Context 指标，也是终端最后展示的主结果。
+- predictions.csv：合并后的实验级真实值、预测均值、标准差、区间和实际重复数。
+- contexts.csv：每次重复实际使用的 Context 实验行号、条件与观测产率。
+- evaluation_metadata.json：检查点、配置、随机种子、聚合口径、聚合后指标和逐次指标均值。
+- predicted_vs_true.png：每行一个任务、每列一个 Context 比例的真实值—预测值散点图，标注 R² 和 MAE；超过八个任务时继续分页。
+- context_size_vs_error.png：各任务的 MAE、RMSE 随 Context 比例变化的曲线。
+- uncertainty_vs_context_size.png：预测标准差随 Context 比例变化的曲线。
 
-同时报告 `base_r2/base_rmse` 作为基础均值诊断，以及 `sample_boundary_fraction`。这些诊断不会替换完整生成分布的 R² 或不确定性。若生成 R² 远低于 base R² 且样本大部分落在 0/1，应检查扩散，而不能仅根据 noise MSE 下降断言模型学好了。旧直接 epsilon 配置在末端约有 157 倍的噪声误差放大；原失败运行的详细检查见输出目录中的 `diagnosis_20261106.md`。
+标准差和区间按原项目使用各次扩散样本的经验混合分布计算，包含单次扩散和 Context 选择之间的变化，区间水平读取 evaluation.interval_level。metrics.csv、metrics.json 和 yield_predictions.png 保留为对应新汇总表、元数据和首张散点图的兼容输出。这里只调整评价汇总和展示，没有引入均值预测器、残差扩散或采样后的均值校正。
 
-## 文件组织
+## Perera/substrate 消融实验
 
-```text
-src/features/
-    __init__.py
-    extract_features.py  # 配置、输入组装、缓存及训练时自动准备
-    rxnfp_features.py
-    drfp_features.py
-    morgan_features.py
-data/<dataset>/features/<representation>/
-    <signature>.pt, <signature>.lock
-checkpoints/<dataset>/<split_method>/
-    best.ckpt, last.ckpt, config.yaml, best.yaml
-outputs/<dataset>/<split_method>/
-    evaluation_metadata.json, contexts.csv, predictions.csv
-    metrics_by_task_context.csv, metrics_summary.csv
-    predicted_vs_true.png, context_size_vs_error.png, uncertainty_vs_context_size.png
-```
+tests/ablate.py 对 features、model、diffusion 和 training 做单因素筛选。实验配置保存在 outputs/suzuki_miyaura_perera/substrate/ablation 下，configs 仍只保留三个公共模板。每种方案使用独立目录，目录中的结果、图片和日志使用固定名称。
 
-多次训练的配置和权重使用相同文件名后缀。训练指标在终端显示，可选通过 W&B 记录，不保存本地训练曲线 CSV 或训练摘要 JSON。评估生成的 CSV、PNG 和 JSON 使用固定文件名，每次评估直接覆盖输出目录中的同名文件，不随 checkpoint 添加版本后缀。`metrics_by_task_context.csv` 保留逐次指标，`predictions.csv` 保存按条件平均后的预测，`metrics_summary.csv` 每行对应一个任务和 Context 比例。终端按任务分别显示汇总，不打印全局 Average R2。metadata 的 `average_r2` 保留为各任务/比例汇总 R² 的宏平均，并记录新的聚合方法。保存的配置包含实际 checkpoint、特征参数快照和数据划分参数，复现实验时使用该配置。
+    python tests/ablate.py --phase screen --gpu 2 --workers 2
+    python tests/ablate.py --phase refine --gpu 2 --workers 2
 
-旧复杂分支的消融、诊断、试跑结果与对应 R-DNP 权重已清理；原始数据、数据缓存和其他数据集的原 NDP 结果保留。旧复杂架构 checkpoint 不兼容当前模型，需要重新训练。
+初筛为 28 组、每组 200 epoch，使用两次 Context 抽样、四个扩散样本选择 EMA 检查点；入选方案延长到 600 epoch，改用五次抽样、32 个扩散样本进行检查点选择和完整验证。切换评估预算时会重新评价已有检查点，避免混用两种口径的分数。中断后重跑命令会读取各方案的 last.ckpt、优化器和随机状态继续，已经完成且任务设置相同的方案会复用结果。
 
-测试：
+主指标是在 validation 上，将每个实验的可用重复预测先平均，再分别计算各底物任务、各 Context 档位的 R²，最后对任务和六档 Context 等权平均。档位为 [0, 1.25, 2.5, 5, 10, 20]，包含零 Context。Pooled R² 不参与选型。各方案固定相同的数据划分和 Context 种子；只在配置锁定后评价 test。
 
-```bash
-python -m unittest discover -s tests -v
-```
+training.seed 可独立控制训练初始化和随机状态，不改变用于数据划分的顶层 seed。training.validation_aggregation: predictions 使普通 train.py 的验证也采用先合并重复预测再评分的口径；不配置时保留原先的逐次指标均值。
+
+本次共比较 37 种训练配置，并对入选检查点增加 30 组采样/微调设置，完整验证排行榜包含 53 个候选（含历史参考和关闭微调对照）。最佳验证集平均 R² 为 0.6386，采用 DRFP-2048、hidden=128、5 层去噪器、cosine/x0、100 个扩散时间步、训练 Context 上限 16，以及推理时 2 步反向采样。公共 task 模板已更新；全局权重、冻结的选型记录及逐项结果见：
+
+- `checkpoints/suzuki_miyaura_perera/substrate/ablation/config.yaml` 和 `best.ckpt`：已选模型及完整推理配置。
+- `outputs/suzuki_miyaura_perera/substrate/ablation/REPORT.md`：实验设计、逐 Context 验证/独立测试结果及限制。
+- `outputs/suzuki_miyaura_perera/substrate/ablation/leaderboard_full.csv`：同一完整评估口径的排序。
+
+锁定后的独立测试六档平均 R² 从 0.7512 提高到 0.7554，主要收益来自零 Context；1.25%、2.5%、5% 档位下降。若只统计非零 Context，平均从 0.8012 降为 0.7712，不能将此结果解读为少量 Context 适应能力全面提高。选型只使用验证集，测试结果不再用于调参。
+
+结构对照新增 model.context_y_scale（默认 1）和 model.context_layers（默认 0）：前者缩放干净 Context token 的产率输入，后者在其进入交叉注意力前增加 Context 自注意力编码层。默认设置的初始化、参数键和前向结果与修改前逐位一致。training.task_shift_std（默认 0）在非空 Context 的训练 episode 中，为 Context 和 Target 同时加一个高斯产率偏移并裁剪到 [0,1]，原始数据和评价标签保持不变。这些结构和增强对照均未超过选中的默认 Context 编码方案。
+
+evaluation.matmul_precision 保存并恢复 PyTorch 的 float32 矩阵乘精度；本次消融和导出配置统一为 high。旧配置未设置该字段时保留原行为。复制其他配置复现实验时，应同时保持 Context 抽样、重复数、样本数、分批方式和数值精度一致。
+
+design.json、protocol.json 记录实验设计，screen/leaderboard.csv 和 refine/leaderboard.csv 记录各阶段排序；trials/<方案>/seed_<训练种子>/ 下保存配置、检查点、训练曲线和逐 Context 验证指标。不同阶段的 Monte Carlo 预算不同，比较优劣时应使用同阶段表格。自定义组合、重复训练和参数复核可复用保存的 jobs.json：
+
+    python tests/ablate.py --phase custom --jobs-file /path/to/jobs.json --gpu 2 --workers 2
+
+## 已训练结果与复现
+
+以下是配置整理前已完成的历史随机划分基准：Ahneman 的 3955 条可用实验，train/val/test=2769/593/593，seed=42。三个集合行号互不重叠；同一底物反应可以出现在不同集合。因此这是已知反应中新条件的评价，不代表新底物泛化性能。它们不是当前 task 配置的性能结果；复现评价需使用各运行保存的配置。
+
+| 模型 | 独立测试 R² | MAE（产率百分点） | RMSE（产率百分点） |
+|---|---:|---:|---:|
+| 直接 y 扩散 | 0.9620 | 3.24 | 5.23 |
+| x、y 联合扩散的前向查询 | 0.9532 | 3.77 | 5.81 |
+
+    python evaluate.py --config checkpoints/buchwald_hartwig_ahneman/random/direct-y-benchmark/config.yaml --gpu 2
+    python evaluate.py --config checkpoints/buchwald_hartwig_ahneman/random/joint-xy-benchmark/config.yaml --gpu 2
+
+评价来自实际反向扩散的样本均值。各 Context 比例单独评价，禁止将不同信息量的查询混合成一个分数。产率统一为 [0,1]；显示为百分比时乘 100。
+
+完整指标、选中条件及限制见 outputs/validation/REPORT.md。
+
+## 生成反应条件
+
+指定目标产率 90%，生成并排序候选：
+
+    python recommend.py \
+      --config checkpoints/buchwald_hartwig_ahneman/random/joint-xy-benchmark/config.yaml \
+      --split test --task-index 0 --target-y 0.9 --num-candidates 512 --top-k 5 --gpu 2
+
+random 拆分每个集合是一个全局任务，用 --core-row-id 指定该集合中某个实验的 source row ID，从而指定固定底物/产物。未指定时使用第一行的反应结构。不会读取该行的真实条件或真实产率作为生成依据。
+
+省略 --target-y，可联合生成 (x,y)。--fixed 接受 JSON，例如固定某种 base，或在有连续变量的数据集中固定 temperature。类别名称必须与保存的词表一致。生成范围为训练中出现的类别；连续变量超出训练范围的候选会从 CLI 推荐中剔除。训练范围检查不代表已经验证化学兼容性。
+
+输出严格区分：
+
+- requested_yield：用户请求的目标产率，是条件约束。
+- joint_sampled_yield：不指定目标时，联合模型生成的产率样本。
+- predicted_yield / predicted_std：对生成的条件另做前向扩散得到的均值/标准差。
+
+requested_yield 不能当作预测值或实际达到的产率。排序使用重新预测的产率，不读取实验标签。
+
+--context-rows 可指定所选任务中已观测的实验行号；按催化剂等分组时允许 Context 来自同任务的不同底物反应。random 模式仍要求 Context 属于固定查询反应。当前已训练 random 模型仅使用 K=0；需要实验反馈适应时，应使用 task 配置重新训练带 Context 的模型。
+
+## 逆向生成评价
+
+`evaluate_joint.py` 对每个固定反应任务独立推荐和统计，全部 CSV/JSON 与七组 PNG/PDF 集中保存在 `outputs/joint_evaluation/`。每张图一列代表一个任务，列标题和表格使用反应物/固定任务条件的化学名称，不对不同任务取平均。置信区间来自同一任务内的 Context/生成重复 bootstrap。已有结果可用 `--replot --output-dir outputs/joint_evaluation` 直接重绘，无需重新采样；`--task-names names.json` 可覆盖任务名称。完整示例见 [docs/EVALUATE_JOINT.md](docs/EVALUATE_JOINT.md)。
+
+    python tests/benchmark_inverse.py \
+      --config checkpoints/buchwald_hartwig_ahneman/random/joint-xy-benchmark/config.yaml \
+      --draws 512 --repeats 3 --assert-quality --gpu 2
+
+每个反应进行三次生成，每次生成 512 组条件；最多选择 5 个与测试池精确匹配的不同组合。候选按独立前向预测排序，选完后才查阅实测产率。随机基线使用相同实验预算，重复抽样 2000 次。
+
+该脚本同时报告高目标、低目标和无条件生成的实测产率，帮助区分逆向生成的贡献和后续排序的贡献。数据集外组合没有真实产率，不能离线宣布成功；精确匹配覆盖率会一起记录。此脚本只适用于全类别条件；连续条件需使用实验或可信仿真作为评价 oracle。
+
+## 检查与连续条件实验
+
+    python -m unittest discover -s tests -v
+    python tests/validate_synthetic.py --device cuda
+
+单元测试覆盖扩散公式、精确类别后验、已知字段保持、目标标签隔离、Context 顺序、随机状态保持、固定指纹的条件隔离，以及 checkpoint 恢复和原目录写入保护。
+
+合成实验对训练/验证/测试使用独立的连续条件与类别条件，并用解析函数评价新生成条件。高目标生成的真实函数均值为 94.8%，无条件生成为 40.9%；它验证连续条件反推能力，不能替代真实化学实验。
+
+目前产率样本的区间覆盖率偏低，不能把输出标准差解释为已校准的实验置信度。
+
+## 论文和实现关系
+
+- NDP：采用直接对产率去噪、共享联合去噪网络及目标产率条件生成的思路，参照第 6.3 节和附录图 8。
+- DANP：借鉴干净 Context、带噪辅助 Context 及任务掩码；辅助 Context 在训练和推理时都仅从当前带噪状态构建。
+- 类别条件采用离散扩散，连续变量采用高斯扩散。这是针对化学条件的改造，并非两篇论文的逐项复现，也不宣称满足完整的随机过程边缘一致性。
+
+详细公式、来源代码链接及差异见 docs/MODEL_NOTES.md。

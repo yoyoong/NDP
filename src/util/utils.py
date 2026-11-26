@@ -24,6 +24,24 @@ def ensure_parent(path: str | Path) -> Path:
     return path
 
 
+class _InlineListDumper(yaml.SafeDumper):
+    """Keep mappings readable and all YAML lists in brackets."""
+
+
+def _represent_inline_list(dumper, value):
+    return dumper.represent_sequence("tag:yaml.org,2002:seq", value, flow_style=True)
+
+
+_InlineListDumper.add_representer(list, _represent_inline_list)
+
+
+def save_config(config: Dict[str, Any], path: str | Path) -> None:
+    path = ensure_parent(path)
+    with path.open("w", encoding="utf-8") as handle:
+        yaml.dump(config, handle, Dumper=_InlineListDumper, sort_keys=False,
+                  allow_unicode=True, width=120)
+
+
 def save_json(value: Any, path: str | Path) -> None:
     path = ensure_parent(path)
     with open(path, "w", encoding="utf-8") as handle:

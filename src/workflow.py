@@ -1,0 +1,484 @@
+"""Shared setup, training, validation, and evaluation workflows.
+
+CLI argument handling stays in train.py, evaluate.py, and recommend.py.
+Models, datasets, and metric/report implementations live in their own packages.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+import hashlib
+import math
+import os
+from pathlib import Path
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+import torch
+from tqdm import tqdm
+
+from .data import ReactionTaskDataModule, resolve_dataset_config, context_percentages
+from .models import NeuralDiffusionProcess
+from .models.adaptation import finetune_options
+from .metrics import regression_metrics
+from .metrics.reporting import METRICS, CONTEXT_COLUMNS, aggregate_task_predictions
+from .util.artifacts import ROOT, local_path, versioned_name
+from .util.utils import lightning_imports, load_config, save_config
+
+
+# Run configuration, preprocessing, and checkpoint loading.
+def configuration(path,mode=None,*,for_training=False):
+    config=resolve_dataset_config(load_config(path))
+    if config.get("model",{}).get("yield_head")=="mlp":
+        config.setdefault("evaluation",{}).setdefault("finetune_prior_strength",0.0)
+        config["evaluation"].setdefault("finetune_objective","trajectory")
+    config.setdefault("evaluation",{}).update(finetune_options(config.get("evaluation",{})))
+    if mode is not None:
+        config["diffusion"]["mode"]=mode
+    if config["data"]["processor"] == "uspto_yield" and config["diffusion"]["mode"] != "yield":
+        raise ValueError("USPTO grams/subgrams supports diffusion.mode=yield: the source tables "
+                         "do not separately annotate condition fields for joint generation")
+    if for_training:
+        training=config["training"]
+        alias=training.pop("validate_every_n_epochs",None)
+        if alias is not None:
+            if "check_val_every_n_epoch" in training and training["check_val_every_n_epoch"]!=alias:
+                raise ValueError("Conflicting validation epoch intervals")
+            training["check_val_every_n_epoch"]=alias
+        if {"steps","validate_every"}&training.keys():
+            raise ValueError("Epoch-based training uses training.max_epochs and "
+                             "training.check_val_every_n_epoch; remove steps/validate_every")
+        for key in ["max_epochs","check_val_every_n_epoch","task_batch_size","log_every_n_steps"]:
+            value=training.get(key,1 if key!="max_epochs" else None)
+            if isinstance(value,bool) or not isinstance(value,int) or value<1:
+                raise ValueError(f"training.{key} must be a positive integer")
+            training[key]=value
+        patience=training.get("patience",50)
+        if patience is not None and (isinstance(patience,bool) or not isinstance(patience,int) or patience<0):
+            raise ValueError("training.patience must be a nonnegative integer or null")
+        training["patience"]=patience
+        aggregation=training.get("validation_aggregation","metrics")
+        if aggregation not in {"metrics","predictions"}:
+            raise ValueError("training.validation_aggregation must be metrics or predictions")
+        if "seed" in training:
+            seed=training["seed"]
+            if isinstance(seed,bool) or not isinstance(seed,int) or not 0<=seed<2**32:
+                raise ValueError("training.seed must be an integer in [0, 2**32)")
+    if config["diffusion"].get("mode")=="joint":
+        if config["features"]["inputs"].get("include_conditions",True):
+            raise ValueError("Joint generation requires features.inputs.include_conditions: false; "
+                             "unknown reaction conditions must not enter the fixed fingerprint")
+        if for_training and config["data"]["split_method"]=="random":
+            raise ValueError("Joint training requires a task split; use configs/ndp_joint.yaml "
+                             "with split_method: substrate, catalyst, or task")
+        unsupported=set(config["data"]["categorical_conditions"])-{"ligand","base","solvent","additive","reagent","catalyst"}
+        if unsupported:
+            raise ValueError(f"Joint condition generation keeps substrates fixed; remove substrate targets {sorted(unsupported)} or use a substrate split")
+    for key in ["checkpoint_dir","output_dir","feature_bank"]:
+        local_path(config["paths"][key])
+    return config
+
+
+def prepare(config,preprocessing=None,*,rebuild_cache=False):
+    data=ReactionTaskDataModule(config,preprocessing=preprocessing,rebuild_cache=rebuild_cache)
+    data.setup()
+    return data
+
+
+def preprocessing(data):
+    return {"vocabs":deepcopy(data.vocabs),"continuous_stats":deepcopy(data.continuous_stats),
+            "continuous_columns":list(data.continuous_columns),"feature_metadata":data.feature_metadata,
+            "allowed_category_ids":{n:sorted({int(v) for task in data.tasks["train"]
+                for v in task["categorical"][n].unique().tolist()}) for n in data.vocabs}}
+
+
+def build_model(config,data):
+    return NeuralDiffusionProcess(config["model"],config["diffusion"],config["training"],data.vocab_sizes,
+        config["data"]["categorical_conditions"],data.continuous_dim,data.feature_dim,
+        context_ratios=[p/100 for p in context_percentages(config)],
+        min_context=int(config["data"].get("min_context",1)),evaluation_cfg=config["evaluation"],
+        feature_metadata=data.feature_metadata,preprocessing=preprocessing(data))
+
+
+def load_run(config_path,checkpoint=None,device="cpu"):
+    config=configuration(config_path)
+    precision=config.get("evaluation",{}).get("matmul_precision")
+    if precision is not None:
+        if precision not in {"highest","high","medium"}:
+            raise ValueError("evaluation.matmul_precision must be highest, high or medium")
+        torch.set_float32_matmul_precision(precision)
+    checkpoint=checkpoint or config["evaluation"]["checkpoint"]
+    model=NeuralDiffusionProcess.load_from_checkpoint(checkpoint,map_location="cpu").to(device).eval()
+    if config["diffusion"]["mode"]!=model.mode:
+        raise ValueError("Checkpoint diffusion mode differs from config")
+    data=prepare(config,model.preprocessing)
+    if model.hparams["feature_metadata"]!=data.feature_metadata:
+        raise ValueError("Checkpoint feature signature differs; use the run's saved config")
+    if data.vocab_sizes!=model.vocab_sizes or list(config["data"]["categorical_conditions"])!=model.names:
+        raise ValueError("Checkpoint category schema differs")
+    if config["data"]["continuous_conditions"]!=model.preprocessing["continuous_columns"]:
+        # Data sources may omit requested continuous columns, e.g. Perera.
+        if data.continuous_columns!=model.preprocessing["continuous_columns"]:
+            raise ValueError("Checkpoint continuous schema differs")
+    return config,data,model
+
+
+# Training artifacts, logging, progress, and early stopping.
+@dataclass
+class RunPaths:
+    checkpoints: Path
+    output: Path
+    version: str
+    last: Path
+
+    def weight(self, name):
+        return self.checkpoints / versioned_name(name, self.version)
+
+    def artifact(self, name):
+        return self.output / name
+
+
+def run_paths(config, args):
+    checkpoints = local_path(args.checkpoint_dir or config["paths"]["checkpoint_dir"])
+    output = local_path(args.output_dir or config["paths"]["output_dir"])
+    version = args.run_name or (config["paths"].get("run_version", "") if args.resume else "")
+    explicit = Path(args.resume) if isinstance(args.resume, str) else None
+    if explicit is not None:
+        explicit = local_path(explicit)
+        if args.checkpoint_dir and checkpoints != explicit.parent:
+            raise ValueError("--checkpoint-dir differs from the explicit resume checkpoint directory")
+        checkpoints = explicit.parent
+        inferred = explicit.stem[5:] if explicit.stem.startswith("last-") else ""
+        version = str(config["paths"].get("run_version", inferred))
+        if args.run_name and args.run_name != version:
+            raise ValueError("--run-name differs from the saved resume version; use its saved config")
+    if not isinstance(version, str) or version in {".", ".."} or any(c in version for c in ("/", "\\")):
+        raise ValueError("--run-name must be a filename suffix without slashes")
+
+    def occupied(tag):
+        weights = ("best.ckpt", "last.ckpt", "config.yaml", "best.yaml")
+        return any((checkpoints / versioned_name(n, tag)).exists() for n in weights)
+
+    if args.resume:
+        last = explicit or checkpoints / versioned_name("last.ckpt", version)
+        if not last.is_file():
+            raise FileNotFoundError(f"No last checkpoint to resume: {last}. Use the run's saved config.")
+    else:
+        if occupied(version):
+            if args.run_name:
+                raise FileExistsError(f"Run {version!r} already exists; choose another --run-name or resume it")
+            index = 1
+            while occupied(f"v{index}"):
+                index += 1
+            version = f"v{index}"
+        last = checkpoints / versioned_name("last.ckpt", version)
+    return RunPaths(checkpoints, output, version, last)
+
+
+def save_run_config(config, paths, *, selected=False):
+    config["paths"].update(checkpoint_dir=str(paths.checkpoints), output_dir=str(paths.output),
+                            run_version=paths.version)
+    config["evaluation"]["checkpoint"] = str(paths.weight("best.ckpt"))
+    save_config(config, paths.weight("config.yaml"))
+    if selected:
+        save_config(config, paths.weight("best.yaml"))
+
+
+def build_loggers(config, *, run_id=None):
+    """Match the original optional W&B logger; no default local training logs."""
+    settings = config.get("logging", {}).get("wandb", {})
+    if not settings.get("enabled", False) or settings.get("mode") == "disabled":
+        return []
+    mode = str(settings.get("mode", "online"))
+    os.environ["WANDB_MODE"] = mode
+    os.environ.pop("WANDB_DISABLED", None)
+    directory = local_path(settings.get("save_dir") or config["paths"]["output_dir"])
+    directory.mkdir(parents=True, exist_ok=True)
+    loggers = lightning_imports()[2]
+    options = {"id": run_id, "resume": "allow"} if run_id else {}
+    logger = loggers.WandbLogger(project=str(settings.get("project", "NDP")),
+        entity=settings.get("entity") or None, name=str(settings.get("name", "test")),
+        save_dir=str(directory), mode=mode, log_model=settings.get("log_model", False),
+        tags=settings.get("tags") or None, group=settings.get("group") or None,
+        job_type="train", **options)
+    logger.log_hyperparams(config)
+    return [logger]
+
+
+def finish_loggers(loggers, status):
+    for logger in loggers:
+        logger.finalize(status)
+        experiment = getattr(logger, "_experiment", None)
+        if experiment is not None:
+            experiment.finish(exit_code=0 if status == "success" else 1)
+
+
+@dataclass
+class ValidationStopper:
+    patience: int | None = 50
+    best: float = -float("inf")
+    wait: int = 0
+
+    def observe(self, score):
+        if score > self.best:
+            self.best, self.wait = score, 0
+            return True, False
+        self.wait += 1
+        return False, self.patience is not None and self.wait >= self.patience
+
+
+class TrainingProgress:
+    """Refresh one training line, including batch and validation progress."""
+    def __init__(self, total, initial=0, enabled=True, stream=None):
+        self.bar = tqdm(total=total, initial=initial, unit="epoch", desc="Training",
+                        dynamic_ncols=True, disable=not enabled, file=stream or sys.stderr,
+                        mininterval=.2)
+        self.metrics = {}
+        self.last_refresh = 0.0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.bar.close()
+
+    def refresh(self, **metrics):
+        self.metrics.update(metrics)
+        self.bar.set_postfix(self.metrics, refresh=False)
+        now = time.monotonic()
+        if now - self.last_refresh >= .2:
+            self.bar.refresh()
+            self.last_refresh = now
+
+    def start_epoch(self, epoch):
+        self.metrics.pop("validation", None)
+        self.metrics.pop("batch", None)
+        self.bar.set_description(f"Epoch {epoch}/{self.bar.total}", refresh=False)
+        self.refresh(phase="train")
+
+    def training_update(self, batch, batches, loss, step):
+        self.refresh(phase="train", batch=f"{batch}/{batches}", **{"train/loss":f"{loss:.5f}", "step":step})
+
+    def validation_update(self, completed, count):
+        self.refresh(phase="val", validation=f"{completed}/{count}")
+
+    def finish_epoch(self, loss, step, score=None, best=None):
+        metrics = {"train/loss":f"{loss:.5f}", "step":step}
+        if score is not None:
+            metrics["val/r2"] = f"{score:.5f}"
+            metrics["best"] = f"{best:.5f}"
+        self.refresh(**metrics)
+        self.bar.update(1)
+
+
+# Epoch traversal and optimizer updates.
+def epoch_batch_count(tasks, *, random_split, task_batch_size, max_target_points):
+    """Count optimizer updates without consuming the training random state."""
+    episodes = math.ceil(len(tasks[0]["y"]) / max_target_points) if random_split else len(tasks)
+    return math.ceil(episodes / task_batch_size)
+
+
+def epoch_batches(tasks, *, random_split, task_batch_size, max_target_points):
+    """Visit each row (random split) or task (task split) once, keeping the tail.
+
+    Each item is (task, target_indices). None selects a fresh Context/Target
+    episode via training_task_loss; row batches always use empty Context.
+    """
+    if not tasks or min(task_batch_size, max_target_points) < 1:
+        raise ValueError("Require training tasks and positive batch/target sizes")
+    if random_split:
+        if len(tasks) != 1:
+            raise ValueError("A random split must contain one pooled training task")
+        task = tasks[0]
+        order = torch.randperm(len(task["y"]), device=task["y"].device)
+        episodes = ((task, indices) for indices in order.split(max_target_points))
+    else:
+        episodes = ((tasks[i], None) for i in torch.randperm(len(tasks)).tolist())
+    batch = []
+    for episode in episodes:
+        batch.append(episode)
+        if len(batch) == task_batch_size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def train_epoch(model, tasks, optimizer, ema, *, random_split, task_batch_size,
+                ema_decay, gradient_clip_val, max_batches=None, on_update=None):
+    model.train()
+    total_loss, total_weight, updates = 0.0, 0, 0
+    batches = epoch_batches(tasks, random_split=random_split,
+        task_batch_size=task_batch_size, max_target_points=model.max_targets)
+    for batch in batches:
+        optimizer.zero_grad(set_to_none=True)
+        weighted_losses, weights = [], []
+        for task, indices in batch:
+            if indices is None:
+                value = model.training_task_loss(task)["loss"]
+                weight = 1
+            else:
+                empty = torch.empty(0, dtype=torch.long, device=model.device)
+                value = model.loss_for_indices(task, empty, indices)["loss"]
+                weight = len(indices)
+            weighted_losses.append(value * weight)
+            weights.append(weight)
+        weight = sum(weights)
+        loss = torch.stack(weighted_losses).sum() / weight
+        if not torch.isfinite(loss):
+            raise FloatingPointError("Nonfinite training loss")
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_val)
+        optimizer.step()
+        with torch.no_grad():
+            for ep, mp in zip(ema.parameters(), model.parameters()):
+                ep.lerp_(mp, 1 - ema_decay)
+        total_loss += float(loss.detach()) * weight
+        total_weight += weight
+        updates += 1
+        if on_update is not None:
+            on_update(updates, total_loss / total_weight)
+        if max_batches is not None and updates >= max_batches:
+            break
+    if not updates:
+        raise ValueError("The training epoch contains no examples")
+    return total_loss / total_weight, updates
+
+
+# Shared disjoint Context/Target evaluation protocol.
+DEFAULT_CONTEXT_PERCENTAGES=(0.0,1.25,2.5,5.0,10.0)
+
+
+def stable_seed(seed,task_id,repeat):
+    return int(hashlib.sha256(f"{seed}:{task_id}:{repeat}".encode()).hexdigest()[:8],16)
+
+
+def context_count(count,percentage,minimum):
+    return min(max(minimum,round(count*percentage/100)),count-1) if percentage>0 else 0
+
+
+def move_task_to_device(task,device):
+    return {k:({n:v.to(device) for n,v in value.items()} if isinstance(value,dict) else
+               value.to(device) if isinstance(value,torch.Tensor) else value)
+            for k,value in task.items()}
+
+
+@torch.no_grad()
+def evaluate_task(model,task,percentages,*,repeats,num_samples,sampling_steps,eta,seed,
+                  sample_batch_size=None,interval_level=.95,variance_floor=1e-4,
+                  finetune=False,finetune_steps=None,finetune_lr=None,finetune_prior_strength=None,
+                  finetune_objective=None):
+    adaptation=finetune_options(dict(finetune=finetune,finetune_steps=finetune_steps,finetune_lr=finetune_lr,
+                                   finetune_prior_strength=finetune_prior_strength,
+                                   finetune_objective=finetune_objective),model=model)
+    if repeats<1 or num_samples<1:raise ValueError("repeats and num_samples must be positive")
+    percentages=list(map(float,percentages))
+    if not percentages or len(set(percentages))!=len(percentages) or any(not 0<=p<100 for p in percentages):
+        raise ValueError("Context percentages must be distinct values in [0,100)")
+    if not 0<interval_level<1 or variance_floor<=0:raise ValueError("Invalid interval/variance settings")
+    device=task["y"].device
+    n=len(task["y"])
+    sizes=[context_count(n,p,model.min_context) for p in percentages]
+    if n-max(sizes)<2:raise ValueError("Need at least two held-out target points")
+    devices=[device.index if device.index is not None else torch.cuda.current_device()] if device.type=="cuda" else []
+    rows=[]
+    for repeat in range(repeats):
+        runseed=stable_seed(seed,task["task_id"],repeat)
+        permutation=np.random.default_rng(runseed).permutation(n)
+        ti=torch.tensor(permutation[max(sizes):],device=device,dtype=torch.long)
+        truth=task["y"][ti,0].cpu().numpy()
+        for percentage,size in zip(percentages,sizes):
+            ci=torch.tensor(permutation[:size],device=device,dtype=torch.long)
+            with torch.random.fork_rng(devices=devices):
+                torch.random.default_generator.manual_seed(runseed+1)
+                for gpu in devices:torch.cuda.default_generators[gpu].manual_seed(runseed+1)
+                samples=model.sample_task(task,ci,ti,num_samples,sampling_steps=sampling_steps,
+                    eta=eta,sample_batch_size=sample_batch_size,**adaptation).float().cpu().numpy().astype(np.float64)
+            if not np.isfinite(samples).all():raise FloatingPointError("Nonfinite predictions")
+            rows.append({"context_repeat":repeat,"context_percentage":percentage,"context_size":size,
+                "finetune_applied":finetune and size>0,
+                "context_indices":ci.cpu(),"target_indices":ti.cpu(),"truth":truth,"samples":samples,
+                "sample_boundary_fraction":float(((samples==0)|(samples==1)).mean()),
+                **regression_metrics(truth,samples,interval_level,variance_floor)})
+    return rows
+
+
+def evaluate(model, tasks, config, *, split="test", num_samples=None, sampling_steps=None,
+             repeats=None, return_details=False, verbose=False):
+    """Return predictions and scores AFTER repeat averaging.
+
+    ``return_details`` additionally returns per-repeat metrics and Context rows.
+    Sampling still goes through the unchanged evaluate_task protocol, using the
+    same Context selections, seed, sample count, adaptation and reverse process.
+    """
+    settings = config["evaluation"]
+    num_samples = int(settings.get("num_samples", 32)) if num_samples is None else num_samples
+    sampling_steps = int(settings.get("sampling_steps", 20)) if sampling_steps is None else sampling_steps
+    repeats = int(settings.get("repeats", 1)) if repeats is None else repeats
+    interval = float(settings.get("interval_level", .95))
+    variance_floor = float(settings.get("variance_floor", 1e-4))
+    predictions, metrics, contexts, summaries = [], [], [], []
+    for original in tasks:
+        task = move_task_to_device(original, model.device)
+        rows = evaluate_task(
+            model, task, model.validation_context_percentages,
+            repeats=repeats, num_samples=num_samples, sampling_steps=sampling_steps, eta=0,
+            seed=int(config["seed"]) + 10000,
+            sample_batch_size=int(settings.get("sample_batch_size", 8)),
+            interval_level=interval, variance_floor=variance_floor,
+            **finetune_options(settings, model=model),
+        )
+        for row in rows:
+            info = {
+                "task_id": task["task_id"], "task_label": task.get("task_label", task["task_id"]),
+                **{key: row[key] for key in ("context_repeat", "context_percentage", "context_size")},
+            }
+            metrics.append({
+                **info, "repeat": row["context_repeat"], "finetune_applied": row["finetune_applied"],
+                "target_points": len(row["target_indices"]), **{key: row[key] for key in METRICS},
+                "sample_boundary_fraction": row["sample_boundary_fraction"],
+            })
+            for observed in row["context_indices"].tolist():
+                contexts.append({
+                    **info, "row_id": int(original["row_id"][observed]),
+                    "condition": original["condition_labels"][observed],
+                    "observed_yield": float(original["y"][observed, 0]),
+                })
+            if verbose:
+                print(f"{task['task_id']} repeat={row['context_repeat']} "
+                      f"context={row['context_percentage']:g}% (K={row['context_size']}): "
+                      f"R2={row['r2']:.4f} MAE={row['mae']:.4f} RMSE={row['rmse']:.4f} "
+                      f"boundary={row['sample_boundary_fraction']:.1%}")
+        task_predictions, task_summary = aggregate_task_predictions(original, rows, interval, variance_floor)
+        predictions.extend(task_predictions)
+        summaries.extend(task_summary)
+    if not metrics:
+        raise ValueError(f"No {split} tasks")
+    result = (pd.DataFrame(predictions), pd.DataFrame(summaries))
+    if return_details:
+        return (*result, pd.DataFrame(metrics), pd.DataFrame(contexts, columns=CONTEXT_COLUMNS))
+    return result
+
+
+def validation(model,tasks,config,on_task=None):
+    settings=config["evaluation"]
+    scores=[]
+    with torch.no_grad():
+        if on_task is not None:on_task(0,len(tasks))
+        for index,task in enumerate(tasks,1):
+            task=move_task_to_device(task,model.device)
+            rows=evaluate_task(model,task,model.validation_context_percentages,
+                repeats=int(config["training"].get("validation_draws",1)),
+                num_samples=int(config["training"].get("validation_samples",8)),
+                sampling_steps=int(settings.get("sampling_steps",20)),eta=0,
+                seed=model.validation_seed,sample_batch_size=8,**finetune_options(settings,model=model))
+            if config["training"].get("validation_aggregation", "metrics") == "predictions":
+                _, summary = aggregate_task_predictions(task, rows,
+                    float(settings.get("interval_level", .95)), float(settings.get("variance_floor", 1e-4)))
+                scores.extend(r["r2"] for r in summary)
+            else:
+                scores.extend(r["r2"] for r in rows)
+            if on_task is not None:on_task(index,len(tasks))
+    return float(np.mean(scores))
