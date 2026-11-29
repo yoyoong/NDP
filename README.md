@@ -26,7 +26,7 @@ src/
 
 项目使用 Python 命名空间包，不创建 `__init__.py` 或 `__main__.py`；导入直接指向具体模块，例如 `src.data.dataset`、`src.models.model`。CUDA 启动设置先于 PyTorch 导入执行，后续目录约定记录在 `AGENTS.md`。
 
-推荐入口支持 `python src/recommend.py` 和 `python -m src.recommend` 两种方式。数据检查入口为 `python -m src.data.dataset --config configs/ndp_yield_task.yaml`。已保存的检查点、特征缓存和实验结果沿用原路径。下文提及的 `tests/` 诊断工具和 `docs/` 补充文档未包含在当前目录中。
+推荐入口支持 `python src/recommend.py` 和 `python -m src.recommend` 两种方式。数据检查入口为 `python -m src.data.dataset --config configs/ndp_yield_task.yaml`，同样会生成所需划分和特征。数据文件使用下文的统一目录规则。下文提及的旧诊断工具和 `docs/` 补充文档未包含在当前目录中。
 
 ## 两种模式
 
@@ -82,11 +82,40 @@ random 的一个 epoch 会打乱并遍历所有训练行，按 max_target_points
 
 ## 数据划分与少量 Context
 
+所有已注册数据集都在训练、评估或数据检查首次加载时自动导出所需的 train/val/test CSV，并按需生成特征。
+已有的划分 CSV 保留，只补齐缺失的阶段文件；三份 CSV 都存在时跳过 CSV 构造和写入。
+需要重新导出或改变同一种 split_method 的 seed、划分比例等设置时，请先删除对应的三份 CSV。
+数据目录统一为以下布局；`val` 表示 validation：
+
+```text
+data/<dataset>/
+  <split_method>_train.csv
+  <split_method>_val.csv
+  <split_method>_test.csv
+  drfp/drfp_embeddings_train.pt
+  drfp/drfp_embeddings_val.pt
+  drfp/drfp_embeddings_test.pt
+  rxnfp/rxnfp_embeddings_<stage>.pt
+  role_aware_morgan/role_aware_morgan_embeddings_<stage>.pt
+```
+
+CSV 仅保存 `reactants`、`product`、数据中已有的条件列以及归一化到 [0,1] 的 `yield`。
+条件包括 reagent、catalyst、ligand、base、solvent、additive，以及已有的 temperature、time 等连续条件；
+没有独立角色标注的其他反应助剂保存在可选的 `agents` 列。反应物和产物使用 SMILES。
+原始编号、来源、预计算特征、任务编号、聚类和划分标记不会写入这些 CSV；行对应关系保存在特征文件内部。
+
+每种特征目录保存当前使用划分的三份 embedding，文件内部校验特征设置、划分方法、随机种子和实验行对应关系。
+有效缓存直接复用，不重新编码或覆盖文件；缺失、损坏、不兼容或显式指定 `--rebuild-features` 时才更新。
+切换划分或 seed 时重新组织已有向量；修改特征设置或分子输入时重新生成不兼容的向量，避免同名文件误用旧数据。
+删除 `data/` 下的文件后，下次加载会从原始数据重新生成，不需要提前生成所有数据集或特征。
+
 ### USPTO grams / subgrams
 
 支持 `data.dataset: uspto_grams` 和 `data.dataset: uspto_subgrams`，也接受 `USPTO (grams)`、`USPTO (subgrams)` 名称。使用 `configs/ndp_yield_random.yaml`，只需把其中的 `data.dataset` 改成对应名称，其余特征与训练设置仍可自行调整，无需增加配置模板。
 
-| 数据集 | 原始目录（本项目 data 下） | 产率列（原值为百分数） | train / val / test 行数 |
+原始预划分文件保存在 `/home/hongyuyang_cluster/dataset/USPTO_yields/` 下，与可清理的项目 `data/` 目录分开：
+
+| 数据集 | 原始目录（USPTO_yields 下） | 产率列（原值为百分数） | train / val / test 行数 |
 |---|---|---|---|
 | uspto_grams | uspto_grams | calc_yield_above | 118571 / 39524 / 39524 |
 | uspto_subgrams | uspto_subgrams | calc_yield_below | 181224 / 60408 / 60408 |
@@ -97,9 +126,57 @@ random 的一个 epoch 会打乱并遍历所有训练行，按 max_target_points
 
 原始表中存在少量 RDKit 无法解析的 SMILES。默认 `data.invalid_smiles: drop`，跳过对应实验、发出提示，并在训练输出的 `data_summary.json` 中通过 `source_preprocessing` 记录分集合数量和全部被排除的原始编号；不修改原始 CSV，不重新编号其余实验，也不改动它们的集合归属。设置 `data.invalid_smiles: error` 可在发现坏样本时立即报错。上表为原始行数，实际训练行数以数据摘要为准。
 
-这些表没有单独标注催化剂、碱、溶剂、温度等条件字段；反应物混合物作为已观测的分子输入保留。目前支持直接扩散预测产率，不支持用这两个表直接训练条件联合生成或按催化剂等字段划分，需先补齐相应的条件标注。RXNFP、DRFP 和 Morgan 沿用公共特征流程；第一次训练会自动生成完整数据集的特征缓存。
+这些表没有单独标注催化剂、碱、溶剂、温度等条件字段；反应物混合物作为已观测的分子输入保留。目前支持直接扩散预测产率，不支持用这两个表直接训练条件联合生成或按催化剂等字段划分，需先补齐相应的条件标注。RXNFP、DRFP 和 Morgan 沿用公共特征流程；第一次训练会自动生成所需的三个划分 CSV 和特征缓存。
 
 可运行 `python -m tests.validate_uspto` 检查全部原始行的标签、编号、划分和 SMILES，并从每个文件抽取少量真实样本验证特征生成、梯度更新、检查点加载和推理。输出位于 `outputs/validation/uspto`；该检查仅验证流程，不代表模型预测性能，完整训练仍通过 `train.py` 启动。
+
+### Neves / JNJ Buchwald–Hartwig
+
+`data.dataset: buchwald_hartwig_neves`（别名 `neves`、`jnj_hte_2024`）读取
+`/home/hongyuyang_cluster/dataset/HTE/BH_HTE_Curated_Dataset/BH_HTE_Curated_Dataset_v20260219.csv`，
+严格选择 `Source == JNJ HTE 2024` 的 11,328 条记录，排除其余来源。
+数据来自 [Neves 等人的论文配套仓库](https://github.com/schwallergroup/bh-hte-ood)。
+默认使用同目录的 `reagent_dictionary.csv`，可通过 `paths.raw_data`、`paths.reagent_dictionary` 覆盖路径。
+
+底物和产物使用表中的 SMILES；类别条件为 catalyst、base、solvent，不额外拆分催化剂中的配体。
+试剂字典按 Role/Name 核对结构并补全空白 SMILES；字典未收录的试剂沿用表中完整结构。
+表中没有温度、时间字段，因此没有连续条件。使用数值 `Yield`，按百分数转为 [0,1]；
+其中 52 条高于 100% 的测量沿用公共流程截断到 1，并在 `source_preprocessing` 中记录。
+不读取原表的 labels、DRFP、QM、聚类或 train_test 列作为模型输入或划分依据。
+
+可从三个公共模板生成配置；以下设置保留全部 888 个底物对任务，包括不足 10 条的任务：
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import yaml
+from src.util.utils import save_config
+
+config = yaml.safe_load(Path("configs/ndp_yield_task.yaml").read_text())
+config["data"].update(dataset="buchwald_hartwig_neves", min_task_size=1)
+config["logging"]["wandb"]["name"] = "buchwald_hartwig_neves.substrate.yield"
+path = Path("outputs/buchwald_hartwig_neves/config-yield-task.yaml")
+save_config(config, path)
+PY
+python -m src.data.dataset --config outputs/buchwald_hartwig_neves/config-yield-task.yaml --cpu
+python train.py --config outputs/buchwald_hartwig_neves/config-yield-task.yaml --gpu 2 --run-name neves-yield
+```
+
+`data.representation` 可选 `drfp`、`rxnfp`、`role_aware_morgan`，训练自动生成相应特征缓存。
+`data.split_method` 可选 `substrate`、`reaction`、`catalyst`、`base`、`solvent`、`random` 或自定义 `task`；
+固定 seed 下生成可复用的 train/val/test，原始 CSV 行号在筛选后保持不变。
+划分导出位于 `data/buchwald_hartwig_neves/<split_method>_{train,val,test}.csv`，
+仅包含 JNJ 数据的 `reactants`、`product`、`catalyst`、`base`、`solvent` 和 `yield`。
+特征位于 `data/buchwald_hartwig_neves/<representation>/<representation>_embeddings_<stage>.pt`。
+默认比例 [0.7,0.15,0.15] 按完整任务划分，实验行比例随任务大小变化。
+在 seed=42、substrate、min_task_size=1 时，train/val/test 分别为 622/133/133 个任务，
+对应 7,958/1,475/1,895 条实验，三个集合互不重叠。
+显式保留模板中的 `min_task_size: 10` 会进一步过滤小任务；需要全部记录时设为 1。
+联合条件/产率训练使用 `configs/ndp_joint.yaml` 作模板，同样修改 dataset 和 min_task_size；
+保持 `features.inputs.include_conditions: false`。随机产率训练使用 random 模板。
+
+适配和文件布局回归检查：`python -m unittest discover -s tests -p 'test_*.py'`。
+文件布局检查使用临时小样本覆盖全部数据集和三种特征，不生成全量数据。
 
 ### 常规任务划分
 

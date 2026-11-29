@@ -13,6 +13,11 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+
+if __name__ == "__main__":
+    from src.util.bootstrap import configure_cuda_from_cli
+    configure_cuda_from_cli("training")
+
 import torch
 from torch.utils.data import DataLoader, Dataset
 
@@ -106,10 +111,10 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         name: {
             "aliases": [f"USPTO ({label})", f"uspto-{label}", label],
             "processor": "uspto_yield",
-            "raw_data": PROJECT_DIR / "data" / name / "train.csv",
+            "raw_data": DATASET_DIR / "USPTO_yields" / name / "train.csv",
             "predefined_split": True,
             "predefined_split_files": {
-                split: PROJECT_DIR / "data" / name / f"{split}.csv"
+                split: DATASET_DIR / "USPTO_yields" / name / f"{split}.csv"
                 for split in SPLIT_NAMES
             },
             "default_split_method": "random",
@@ -148,6 +153,15 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         "aliases": ["rinehart", "lucid_somnambulist", "roche_2023"],
         "processor": "buchwald_rinehart",
         "raw_data": HTE_DIR / "Buchwald-Hartwig_Rinehart.processed.csv",
+        "categorical_conditions": ["catalyst", "base", "solvent"],
+        "continuous_conditions": [],
+        "task_fields": ["electrophile", "nucleophile"],
+    },
+    "buchwald_hartwig_neves": {
+        "aliases": ["neves", "jnj_hte_2024"],
+        "processor": "buchwald_neves",
+        "raw_data": HTE_DIR / "BH_HTE_Curated_Dataset" / "BH_HTE_Curated_Dataset_v20260219.csv",
+        "reagent_dictionary": HTE_DIR / "BH_HTE_Curated_Dataset" / "reagent_dictionary.csv",
         "categorical_conditions": ["catalyst", "base", "solvent"],
         "continuous_conditions": [],
         "task_fields": ["electrophile", "nucleophile"],
@@ -300,6 +314,14 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     paths = resolved.setdefault("paths", {})
     paths.setdefault("raw_data", str(spec["raw_data"]))
     if spec.get("predefined_split_files") is not None:
+        # Older saved configs used generated-data directories for source files.
+        # Those inputs now live with the other read-only original datasets.
+        old_source_dir = PROJECT_DIR / "data" / dataset
+        if Path(paths["raw_data"]) == old_source_dir / "train.csv":
+            paths["raw_data"] = str(spec["raw_data"])
+        old_split_files = {name: str(old_source_dir / f"{name}.csv") for name in SPLIT_NAMES}
+        if paths.get("predefined_split_files") == old_split_files:
+            paths.pop("predefined_split_files")
         paths.setdefault(
             "predefined_split_files",
             {
@@ -309,34 +331,25 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         )
     if spec.get("processed_data") is not None:
         paths.setdefault("processed_data", str(spec["processed_data"]))
-    artifact_dir = Path(paths.get("data_root", PROJECT_DIR / "data")) / dataset / split_method
+    if spec.get("reagent_dictionary") is not None:
+        paths.setdefault("reagent_dictionary", str(spec["reagent_dictionary"]))
+    artifact_dir = Path(paths.get("data_root", PROJECT_DIR / "data")) / dataset
     experiment_dir = Path(paths.get("output_root", PROJECT_DIR / "outputs")) / dataset / split_method
     checkpoint_dir = Path(paths.get("checkpoint_root", PROJECT_DIR / "checkpoints")) / dataset / split_method
     paths.setdefault("experiment_dir", str(experiment_dir))
-    legacy_embedding_cache = paths.pop("embedding_cache", None)
+    paths.pop("embedding_cache", None)
     paths.pop("split_file", None)
+    paths.pop("feature_bank", None)
     method = data["representation"]
-    signature = feature_signature(resolved)[:12]
-    paths.setdefault("feature_bank", str(artifact_dir.parent / "features" / method / f"{signature}.pt"))
-    if "embedding_caches" not in paths and legacy_embedding_cache:
-        base = Path(legacy_embedding_cache)
-        paths["embedding_caches"] = {
-            name: str(base.with_name(f"{base.stem}_{name}{base.suffix}"))
-            for name in SPLIT_NAMES
-        }
-    elif "embedding_caches" in paths:
-        missing = [name for name in SPLIT_NAMES if name not in paths["embedding_caches"]]
-        if missing:
-            raise KeyError(f"paths.embedding_caches is missing entries: {missing}")
-    if "split_csvs" not in paths:
-        paths["split_csvs"] = {
-            name: str(artifact_dir / f"{split_method}_{name}.csv")
-            for name in SPLIT_NAMES
-        }
-    else:
-        missing = [name for name in SPLIT_NAMES if name not in paths["split_csvs"]]
-        if missing:
-            raise KeyError(f"paths.split_csvs is missing entries: {missing}")
+    # Recompute derived paths even for saved configs using the former layout.
+    paths["embedding_caches"] = {
+        name: str(artifact_dir / method / f"{method}_embeddings_{name}.pt")
+        for name in SPLIT_NAMES
+    }
+    paths["split_csvs"] = {
+        name: str(artifact_dir / f"{split_method}_{name}.csv")
+        for name in SPLIT_NAMES
+    }
     paths.setdefault("output_dir", str(experiment_dir))
     paths.setdefault("checkpoint_dir", str(checkpoint_dir))
     resolved.setdefault("evaluation", {}).setdefault(
@@ -666,6 +679,9 @@ def load_reaction_frame(
         frame = _prepare_buchwald_ahneman(frame, aliases)
     elif config["data"].get("processor") == "buchwald_rinehart":
         frame = _prepare_buchwald_rinehart(frame, aliases)
+    elif config["data"].get("processor") == "buchwald_neves":
+        from src.data.buchwald_neves import prepare_buchwald_neves
+        frame = prepare_buchwald_neves(frame, read_table(paths["reagent_dictionary"]))
     elif config["data"].get("processor") == "deoxyfluorination_nielsen":
         frame = _prepare_deoxyfluorination_nielsen(frame, aliases)
     elif config["data"].get("processor") == "reaxys_multicondi_yield":
@@ -986,70 +1002,88 @@ def create_data_split(frame: pd.DataFrame, config: Mapping[str, Any]) -> SplitAs
     return SplitAssignment(row_indices, split_task_ids, requested, effective)
 
 
-def extract_raw_split_frames(
+def extract_processed_split_frames(
     config: Mapping[str, Any],
     frame: pd.DataFrame,
     assignment: SplitAssignment,
 ) -> Dict[str, pd.DataFrame]:
-    """Select each split directly from the configured raw data table.
+    """Export only molecular inputs, observed conditions and normalized yield.
 
-    Prepared model rows retain ``source_row`` as their link to the original
-    input. Most processors use a zero-based source position; datasets with an
-    explicit non-positional row identifier fall back to matching that column.
-    Exported rows are sorted back into original-file order for readability.
+    Always retain observed chemistry, including when joint fingerprints omit
+    conditions. Source IDs, task IDs, source features and split metadata stay
+    internal. CSV row order matches the corresponding embedding cache exactly.
     """
-    if config["data"].get("predefined_split", False):
-        result = {}
-        for name, indices in assignment.row_indices.items():
-            raw = read_table(
-                config["paths"]["predefined_split_files"][name],
-                sheet_name=config["data"].get("sheet_name", 0),
-            )
-            positions = frame.iloc[indices][PREDEFINED_SOURCE_ROW_COLUMN].to_numpy(np.int64)
-            result[name] = raw.iloc[np.sort(positions)].reset_index(drop=True)
-        return result
+    from src.features.extract_features import build_reaction_inputs, canonical_components
 
-    raw_path = Path(config["paths"]["raw_data"])
-    raw = read_table(raw_path, sheet_name=config["data"].get("sheet_name", 0))
-    source_values = frame["source_row"]
-    numeric = pd.to_numeric(source_values, errors="coerce")
+    condition_names = [name for name in dict.fromkeys([
+        "reagent", "catalyst", "ligand", "base", "solvent", "additive",
+        *config["data"]["categorical_conditions"],
+        "temperature", "time", *config["data"]["continuous_conditions"],
+    ]) if name in frame and name not in {"electrophile", "nucleophile", "reaction", "product"}]
+    export_config = copy.deepcopy(config)
+    inputs = export_config["features"]["inputs"]
+    inputs["include_conditions"] = True
+    inputs["agent_columns"] = list(dict.fromkeys([
+        *inputs.get("agent_columns", []),
+        "reagent", "catalyst", "ligand", "base", "solvent", "additive",
+    ]))
+    records = build_reaction_inputs(frame, export_config)
+    result = pd.DataFrame({
+        "reactants": [".".join(record.reactants) for record in records],
+        "product": [".".join(record.products) for record in records],
+    })
+    # Some sources keep unannotated constants in the reaction mixture. Preserve
+    # those agents, without duplicating molecules already in condition columns.
+    remaining_agents = []
+    mappings = inputs.get("smiles_mappings", {})
+    for (_, row), record in zip(frame.iterrows(), records):
+        agents = list(record.agents)
+        for name in inputs["agent_columns"]:
+            value = row.get(name)
+            if pd.isna(value) or str(value).strip() in {"", MISSING_CATEGORY, "nan", "None"}:
+                continue
+            value = str(value).strip()
+            try:
+                molecules = canonical_components(mappings.get(name, {}).get(value, value))
+            except ValueError:
+                continue
+            for molecule in molecules:
+                if molecule in agents:
+                    agents.remove(molecule)
+        remaining_agents.append(".".join(agents))
+    if any(remaining_agents):
+        result["agents"] = remaining_agents
+    for name in condition_names:
+        result[name] = frame[name].reset_index(drop=True).replace(MISSING_CATEGORY, np.nan)
+    result["yield"] = frame["yield"].to_numpy()
+    return {
+        name: result.iloc[assignment.row_indices[name]].reset_index(drop=True)
+        for name in SPLIT_NAMES
+    }
 
-    if (
-        numeric.notna().all()
-        and np.equal(numeric, np.floor(numeric)).all()
-        and numeric.between(0, len(raw) - 1).all()
-    ):
-        source_positions = numeric.astype(int).to_numpy()
-    else:
-        aliases = config["data"].get("columns", COMMON_COLUMN_ALIASES)
-        raw_source_column = resolve_column(raw.columns, aliases.get("source_row", []))
-        if raw_source_column is None:
-            raise ValueError(
-                f"Cannot map processed rows back to raw data {raw_path}: "
-                "source_row is not a zero-based position and the raw table has no source-row column"
-            )
-        raw_keys = raw[raw_source_column].astype(str)
-        if raw_keys.duplicated().any():
-            raise ValueError(
-                f"Cannot map rows through non-unique raw source column {raw_source_column!r}"
-            )
-        key_to_position = {
-            value: position for position, value in enumerate(raw_keys.tolist())
-        }
-        missing = sorted(set(source_values.astype(str)) - set(key_to_position))
-        if missing:
-            raise ValueError(
-                f"Raw data {raw_path} is missing source-row values: {missing[:10]}"
-            )
-        source_positions = np.asarray(
-            [key_to_position[value] for value in source_values.astype(str)], dtype=np.int64
-        )
 
-    result: Dict[str, pd.DataFrame] = {}
-    for name in SPLIT_NAMES:
-        positions = source_positions[np.asarray(assignment.row_indices[name], dtype=np.int64)]
-        result[name] = raw.iloc[np.sort(positions)].reset_index(drop=True)
-    return result
+def write_processed_splits(config: Mapping[str, Any], frame: pd.DataFrame,
+                           assignment: SplitAssignment) -> None:
+    """Keep existing CSVs and export only stages that have not been saved yet."""
+    import fcntl
+
+    from src.features.extract_features import atomic_write
+    from src.util.artifacts import local_path
+
+    paths = {name: local_path(path) for name, path in config["paths"]["split_csvs"].items()}
+    if all(path.is_file() for path in paths.values()):
+        return
+    directory = paths["train"].parent
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".prepare.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Another loader may have generated these files while we waited.
+        missing = {name: path for name, path in paths.items() if not path.is_file()}
+        if not missing:
+            return
+        frames = extract_processed_split_frames(config, frame, assignment)
+        for name, path in missing.items():
+            atomic_write(path, lambda temporary, rows=frames[name]: rows.to_csv(temporary, index=False))
 
 
 def frame_fingerprint(frame: pd.DataFrame) -> str:
@@ -1245,6 +1279,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
         frame, resolved, continuous = load_reaction_frame(self.config)
         from ..features.extract_features import load_feature_caches, prepare_features
         assignment = create_data_split(frame, self.config)
+        write_processed_splits(self.config, frame, assignment)
         caches = self.config["paths"].get("embedding_caches", {})
         cache_path = Path(caches["train"]) if "train" in caches else None
         # Legacy task-core features are only allowed for explicitly requested
@@ -1261,7 +1296,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
                 self.config, frame, cores, self.feature_dim, assignment=assignment,
             )
         else:
-            payload = prepare_features(self.config, overwrite=self.rebuild_cache)
+            payload = prepare_features(self.config, frame=frame, assignment=assignment, overwrite=self.rebuild_cache)
             embeddings, row_indices = load_feature_caches(self.config, frame, assignment, payload=payload)
             feature_ids = dict(zip(payload["row_keys"], payload["row_feature_ids"]))
             row_cores = [payload["reaction_smiles"][feature_ids[key]] for key in frame["__feature_row_key"]]
@@ -1535,9 +1570,11 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Inspect the HTE data split and prepare current reaction features"
+        description="Prepare reaction features, export processed train/val/test CSVs and inspect the split"
     )
     parser.add_argument("--config", default="configs/ndp_yield_random.yaml")
+    parser.add_argument("--gpu", help="CUDA device visibility, configured before importing PyTorch")
+    parser.add_argument("--cpu", action="store_true", help="Disable CUDA for feature preparation")
     parser.add_argument(
         "--require-embeddings",
         action="store_true",

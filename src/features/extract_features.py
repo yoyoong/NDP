@@ -96,20 +96,38 @@ def feature_row_keys(frame, config):
     return keys
 
 
-def _load_bank(config):
-    path = Path(config["paths"]["feature_bank"])
+def _cache_header(config):
+    return {
+        "version": CACHE_VERSION, "layout": "stage_embeddings_v1",
+        "dataset": config["data"]["dataset"],
+        "representation": config["data"]["representation"],
+        "feature_signature": feature_signature(config),
+        "embedding_dim": int(config["features"]["embedding_dim"]),
+    }
+
+
+def _split_metadata(config, assignment):
+    return {
+        "split_method": config["data"]["split_method"],
+        "task_fields": list(config["data"]["task_fields"]),
+        "min_task_size": int(config["data"].get("min_task_size", 1)),
+        "seed": int(config["seed"]),
+        "requested_ratios": assignment.requested_ratios,
+        "effective_ratios": assignment.effective_ratios,
+    }
+
+
+def _load_bank(config, split):
+    path = Path(config["paths"]["embedding_caches"][split])
     if not path.is_file():
-        raise FileNotFoundError(f"Dataset feature cache not found: {path}. {extraction_hint(config)}")
+        raise FileNotFoundError(f"{split} feature cache not found: {path}. {extraction_hint(config)}")
     payload = torch.load(path, map_location="cpu", weights_only=False)
-    expected = {"version": CACHE_VERSION, "dataset": config["data"]["dataset"],
-                "representation": config["data"]["representation"],
-                "feature_signature": feature_signature(config),
-                "embedding_dim": int(config["features"]["embedding_dim"])}
     if not isinstance(payload, dict):
-        raise ValueError(f"Invalid dataset feature cache: {path}. {extraction_hint(config)}")
+        raise ValueError(f"Invalid feature cache: {path}. {extraction_hint(config)}")
+    expected = {**_cache_header(config), "split": split}
     changed = [key for key, value in expected.items() if payload.get(key) != value]
     if changed:
-        raise ValueError(f"Stale dataset feature cache {path}; changed: {changed}. {extraction_hint(config)}")
+        raise ValueError(f"Stale feature cache {path}; changed: {changed}. {extraction_hint(config)}")
     keys, ids = payload.get("row_keys"), payload.get("row_feature_ids")
     if (not isinstance(keys, list) or not isinstance(ids, list) or len(keys) != len(ids)
             or any(not isinstance(value, str) for value in [*keys, *ids])
@@ -120,20 +138,31 @@ def _load_bank(config):
 
 
 def load_feature_caches(config, frame, assignment, *, payload=None):
-    """Read one full-dataset cache and select the requested split rows in memory."""
-    payload = _load_bank(config) if payload is None else payload
-    lookup = dict(zip(payload["row_keys"], payload["row_feature_ids"]))
+    """Validate stage membership and align cached vectors with model rows."""
     keys = frame["__feature_row_key"].tolist()
+    if payload is None:
+        lookup, embeddings = {}, {}
+        for name, indices in assignment.row_indices.items():
+            bank = _load_bank(config, name)
+            if (bank.get("split_metadata") != _split_metadata(config, assignment)
+                    or bank.get("row_indices") != indices
+                    or bank["row_keys"] != [keys[index] for index in indices]):
+                raise ValueError(f"Stale {name} feature cache; split membership changed. {extraction_hint(config)}")
+            lookup.update(zip(bank["row_keys"], bank["row_feature_ids"]))
+            embeddings.update(bank["embeddings"])
+    else:
+        lookup = dict(zip(payload["row_keys"], payload["row_feature_ids"]))
+        embeddings = payload["embeddings"]
     missing = set(keys) - set(lookup)
     if missing:
-        raise ValueError(f"Stale dataset feature cache: {len(missing)} source rows have missing/changed molecular inputs. "
+        raise ValueError(f"Stale feature cache: {len(missing)} source rows have missing/changed molecular inputs. "
                          f"{extraction_hint(config)}")
     checked = {}
     for key in {lookup[row] for row in keys}:
-        value = payload["embeddings"].get(key)
+        value = embeddings.get(key)
         if (not isinstance(value, torch.Tensor) or value.shape != (int(config["features"]["embedding_dim"]),)
                 or not torch.isfinite(value).all()):
-            raise ValueError(f"Invalid feature vector {key} in {config['paths']['feature_bank']}. {extraction_hint(config)}")
+            raise ValueError(f"Invalid feature vector {key}. {extraction_hint(config)}")
         checked[key] = value.float()
     vectors = {name: {index: checked[lookup[keys[index]]] for index in indices}
                for name, indices in assignment.row_indices.items()}
@@ -268,36 +297,52 @@ def generate_features(method, reactions, settings):
     raise ValueError(f"Unknown representation: {method}")
 
 
-def prepare_features(config, *, overwrite=False):
-    """Prepare the selected representation as part of data setup, under a lock."""
-    from ..data.dataset import load_reaction_frame, resolve_dataset_config
+def prepare_features(config, *, frame=None, assignment=None, overwrite=False):
+    """Prepare three stage caches, reusing fingerprints across changed splits.
+
+    File names are stable. Feature settings, row keys and split membership are
+    validated inside each file, so changing grouping, seed or molecular inputs
+    cannot silently reuse an incompatible cache.
+    """
+    from src.data.dataset import load_reaction_frame, resolve_dataset_config, create_data_split
+    from src.util.artifacts import local_path
 
     config = resolve_dataset_config(config)
-    # Read all source reactions independently of the current task axis/filter.
-    frame, resolved, _ = load_reaction_frame(config, for_features=True)
+    if frame is None:
+        frame, _, _ = load_reaction_frame(config)
+    if assignment is None:
+        assignment = create_data_split(frame, config)
     reactions = [record.smiles for record in build_reaction_inputs(frame, config)]
     ids = [hashlib.sha256(value.encode()).hexdigest() for value in reactions]
     unique = dict(zip(ids, reactions))
     row_keys = frame["__feature_row_key"].tolist()
     method = config["data"]["representation"]
     dimension = int(config["features"]["embedding_dim"])
-    path = Path(config["paths"]["feature_bank"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a") as lock:
+    paths = {name: local_path(path) for name, path in config["paths"]["embedding_caches"].items()}
+    directory = paths["train"].parent
+    directory.mkdir(parents=True, exist_ok=True)
+    metadata = _split_metadata(config, assignment)
+    with (directory / ".prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        bank, embeddings = {}, {}
-        if path.is_file() and not overwrite:
-            try:
-                bank = _load_bank(config)
-            except (EOFError, OSError, ValueError, TypeError, RuntimeError, pickle.UnpicklingError) as error:
-                print(f"[features] Rebuilding unusable {method} cache: {error}", flush=True)
-            else:
-                cached_reactions = bank.get("reaction_smiles", {})
+        banks, embeddings, damaged = {}, {}, set()
+        for name, path in paths.items():
+            if path.is_file() and not overwrite:
+                try:
+                    bank = _load_bank(config, name)
+                except (EOFError, OSError, ValueError, TypeError, RuntimeError, pickle.UnpicklingError) as error:
+                    print(f"[features] Rebuilding unusable {method}/{name} cache: {error}", flush=True)
+                    continue
+                banks[name] = bank
+                cached_reactions = bank["reaction_smiles"]
+                if not set(bank["row_feature_ids"]).issubset(bank["embeddings"]):
+                    damaged.add(name)
                 for key, value in bank["embeddings"].items():
                     if (key in unique and cached_reactions.get(key) == unique[key]
                             and isinstance(value, torch.Tensor) and value.shape == (dimension,)
                             and torch.isfinite(value).all()):
                         embeddings[key] = value
+                    elif key in unique:
+                        damaged.add(name)
         missing = sorted(set(unique) - set(embeddings))
         if missing:
             print(f"[features] {method}: extracting {len(missing)} current reaction fingerprints", flush=True)
@@ -305,12 +350,26 @@ def prepare_features(config, *, overwrite=False):
             if values.shape != (len(missing), dimension) or not torch.isfinite(values).all():
                 raise ValueError(f"Expected finite {method} features {(len(missing), dimension)}, got {tuple(values.shape)}")
             embeddings.update({key: values[i].detach().cpu().float().clone() for i, key in enumerate(missing)})
-        if (overwrite or missing or bank.get("row_keys") != row_keys or bank.get("row_feature_ids") != ids):
-            bank = {"version": CACHE_VERSION, "dataset": config["data"]["dataset"],
-                    "representation": method, "feature_signature": feature_signature(config),
-                    "embedding_dim": dimension, "row_keys": row_keys, "row_feature_ids": ids,
-                    "embeddings": embeddings, "reaction_smiles": unique, "resolved_columns": resolved}
-            atomic_write(path, lambda temporary: torch.save(bank, temporary))
+        for name, indices in assignment.row_indices.items():
+            keys = [row_keys[index] for index in indices]
+            feature_ids = [ids[index] for index in indices]
+            stage_ids = set(feature_ids)
+            old = banks.get(name, {})
+            # Rewriting also repairs a corrupt/missing vector in an otherwise
+            # valid file. A label change alone never requires re-encoding.
+            repair = name in damaged or bool(stage_ids.intersection(missing))
+            if (overwrite or repair or old.get("row_keys") != keys
+                    or old.get("row_feature_ids") != feature_ids
+                    or old.get("row_indices") != indices
+                    or old.get("split_metadata") != metadata):
+                stage = {**_cache_header(config), "split": name,
+                         "split_metadata": metadata, "row_indices": indices,
+                         "source_rows": frame.iloc[indices]["source_row"].tolist(),
+                         "row_keys": keys, "row_feature_ids": feature_ids,
+                         "embeddings": {key: embeddings[key] for key in stage_ids},
+                         "reaction_smiles": {key: unique[key] for key in stage_ids}}
+                atomic_write(paths[name], lambda temporary, stage=stage: torch.save(stage, temporary))
     print(f"[features] {method}: dim={dimension}, rows={len(frame)}, "
-          f"generated={len(missing)}, cache={path}", flush=True)
-    return bank
+          f"generated={len(missing)}, caches={directory}", flush=True)
+    return {**_cache_header(config), "row_keys": row_keys, "row_feature_ids": ids,
+            "embeddings": embeddings, "reaction_smiles": unique}

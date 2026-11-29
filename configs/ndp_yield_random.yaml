@@ -9,10 +9,11 @@ logging:
     mode: online
 
 data:
+  # suzuki_miyaura_perera/buchwald_hartwig_ahneman/buchwald_hartwig_neves/buchwald_hartwig_rinehart/deoxyfluorination_nielsen
   dataset: buchwald_hartwig_ahneman
-  representation: drfp
+  representation: rxnfp
   split_method: random
-  split_ratios: [0.5, 0, 0.5]
+  split_ratios: [0.7, 0, 0.3]
   min_task_size: 10
   use_context: false
   context_percentages: [0]

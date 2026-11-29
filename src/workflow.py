@@ -76,8 +76,11 @@ def configuration(path,mode=None,*,for_training=False):
         unsupported=set(config["data"]["categorical_conditions"])-{"ligand","base","solvent","additive","reagent","catalyst"}
         if unsupported:
             raise ValueError(f"Joint condition generation keeps substrates fixed; remove substrate targets {sorted(unsupported)} or use a substrate split")
-    for key in ["checkpoint_dir","output_dir","feature_bank"]:
+    for key in ["checkpoint_dir","output_dir"]:
         local_path(config["paths"][key])
+    for key in ["split_csvs","embedding_caches"]:
+        for path in config["paths"][key].values():
+            local_path(path)
     return config
 
 
