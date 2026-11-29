@@ -2,6 +2,11 @@
 from __future__ import annotations
 import argparse,json
 from pathlib import Path
+import sys
+
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from src.util.bootstrap import configure_cuda_from_cli
 configure_cuda_from_cli("evaluation","configs/ndp_joint.yaml")
 import torch

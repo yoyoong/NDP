@@ -21,7 +21,7 @@ import pandas as pd
 import torch
 import yaml
 
-from ...util.artifacts import ROOT
+from ..util.artifacts import ROOT
 
 DEFAULT_CONFIG = ROOT / "configs" / "ndp_yield_random.yaml"
 METHODS = ("rxnfp", "drfp", "role_aware_morgan")
@@ -178,7 +178,7 @@ def build_reaction_inputs(frame, config):
     # Perera's public TSV puts substrates, catalysts and conditions on the left.
     # The existing dataset-specific substrate inference isolates the coupling pair.
     if config["data"]["processor"] == "suzuki_perera" and "reaction_core" not in frame:
-        from ..dataset import infer_reaction_cores
+        from ..data.dataset import infer_reaction_cores
         substrates = frame.copy()
         substrates["task_id"] = substrates[["electrophile", "nucleophile"]].astype(str).agg(" || ".join, axis=1)
         inferred = infer_reaction_cores(substrates.drop(columns=["task_core"], errors="ignore"))
@@ -270,7 +270,7 @@ def generate_features(method, reactions, settings):
 
 def prepare_features(config, *, overwrite=False):
     """Prepare the selected representation as part of data setup, under a lock."""
-    from ..dataset import load_reaction_frame, resolve_dataset_config
+    from ..data.dataset import load_reaction_frame, resolve_dataset_config
 
     config = resolve_dataset_config(config)
     # Read all source reactions independently of the current task axis/filter.

@@ -1,6 +1,6 @@
 """Shared setup, training, validation, and evaluation workflows.
 
-CLI argument handling stays in train.py, evaluate.py, and recommend.py.
+CLI argument handling stays in train.py, evaluate.py, and src/recommend.py.
 Models, datasets, and metric/report implementations live in their own packages.
 """
 from __future__ import annotations
@@ -19,10 +19,10 @@ import pandas as pd
 import torch
 from tqdm import tqdm
 
-from .data import ReactionTaskDataModule, resolve_dataset_config, context_percentages
-from .models import NeuralDiffusionProcess
+from .data.dataset import ReactionTaskDataModule, resolve_dataset_config, context_percentages
+from .models.model import NeuralDiffusionProcess
 from .models.adaptation import finetune_options
-from .metrics import regression_metrics
+from .metrics.regression import regression_metrics
 from .metrics.reporting import METRICS, CONTEXT_COLUMNS, aggregate_task_predictions
 from .util.artifacts import ROOT, local_path, versioned_name
 from .util.utils import lightning_imports, load_config, save_config

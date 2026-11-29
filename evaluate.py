@@ -12,7 +12,7 @@ import torch
 import pandas as pd
 
 from src.workflow import load_run, local_path, evaluate
-from src.metrics import regression_metrics_from_summary
+from src.metrics.regression import regression_metrics_from_summary
 from src.metrics.reporting import METRICS, make_plots
 from src.models.adaptation import finetune_options
 from src.util.utils import seed_everything, save_json

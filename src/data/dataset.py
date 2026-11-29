@@ -18,7 +18,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from ..util.artifacts import ROOT as PROJECT_DIR
 from ..util.utils import lightning_imports, load_config
-from .features.extract_features import (
+from ..features.extract_features import (
     CACHE_VERSION, feature_row_keys, feature_signature, resolve_feature_config,
 )
 
@@ -1243,7 +1243,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
         if self.frame is not None:
             return
         frame, resolved, continuous = load_reaction_frame(self.config)
-        from .features.extract_features import load_feature_caches, prepare_features
+        from ..features.extract_features import load_feature_caches, prepare_features
         assignment = create_data_split(frame, self.config)
         caches = self.config["paths"].get("embedding_caches", {})
         cache_path = Path(caches["train"]) if "train" in caches else None
@@ -1482,7 +1482,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
 def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) -> Dict[str, Any]:
     config = resolve_dataset_config(config)
     frame, resolved, continuous = load_reaction_frame(config)
-    from .features.extract_features import build_reaction_inputs
+    from ..features.extract_features import build_reaction_inputs
     records = build_reaction_inputs(frame, config)
     row_cores = pd.Series([record.smiles for record in records], index=frame.index)
     cores = {}
@@ -1497,7 +1497,7 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
                 and torch.load(path, map_location="cpu", weights_only=False).get("version") == 2):
             load_split_embedding_caches(config, frame, infer_reaction_cores(frame), int(config["features"]["embedding_dim"]), assignment=assignment)
         else:
-            from .features.extract_features import load_feature_caches
+            from ..features.extract_features import load_feature_caches
             load_feature_caches(config, frame, assignment)
     global_task = config["data"]["split_method"] == "random"
     task_sizes = (

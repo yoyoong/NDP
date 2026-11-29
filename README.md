@@ -7,38 +7,26 @@
 ```text
 train.py                         训练命令行入口
 evaluate.py                      评估、导出指标和图片的入口
-recommend.py                     条件生成与推荐入口
+evaluate_joint.py                联合扩散的离线条件发现评估入口
 src/
+  recommend.py                   条件生成与推荐入口
+  features/                      RXNFP、DRFP、Morgan 和特征缓存
   models/                        模型、注意力、扩散及 Context 微调
   data/
     dataset.py                   数据读取、预处理、任务划分与 DataModule
     uspto.py                     USPTO grams/subgrams 的分词 SMILES 和产率适配
-    features/                    RXNFP、DRFP、Morgan 和特征缓存
   metrics/
     regression.py                R²、误差及不确定性指标
     reporting.py                 重复预测汇总和评估图片
   util/                          配置读写、随机种子、路径、文件命名和 CUDA 启动配置
   workflow.py                    配置/数据/模型加载、训练 epoch、验证和采样评估
-tests/
-  test_*.py                      回归测试
-  ablate.py                      可恢复的消融实验
-  benchmark_finetune.py           Context 微调对照
-  benchmark_inverse.py            条件生成基准
-  diagnose_context.py            Context 使用情况诊断
-  audit_rdnp_gap.py               与原 RDNP 的差异检查
-  validate_synthetic.py           合成任务验证
-  verify_refactor.py              本次目录迁移的数值一致性检查
-  validate_uspto.py               USPTO 全量数据检查与真实样本训练/推理检查
-  ablation_tools/                已保存 Perera 消融的选型、报告、绘图及兼容性工具
 ```
 
 原 runtime.py、training.py、evaluation.py 和 workflow.py 的公共流程已合并至 `src/workflow.py`；它同时服务训练和推理。根目录保留三个命令行入口，指标与绘图实现在 `src/metrics`。公共流程不导入命令行脚本，训练验证与独立评估共享采样协议及重复预测汇总。
 
-诊断工具同时支持文件路径和模块方式，例如 `python tests/ablate.py --help`、`python -m tests.ablate --help`。`src/util/__init__.py` 保持轻量，CUDA 启动设置先于 PyTorch 导入执行。运行全部测试：
+项目使用 Python 命名空间包，不创建 `__init__.py` 或 `__main__.py`；导入直接指向具体模块，例如 `src.data.dataset`、`src.models.model`。CUDA 启动设置先于 PyTorch 导入执行，后续目录约定记录在 `AGENTS.md`。
 
-    python -m unittest discover -s tests -t . -v
-
-数据检查入口仍为 `python -m src.data --config configs/ndp_yield_task.yaml`。已保存的检查点、特征缓存和实验结果沿用原路径；`outputs` 中的历史源码快照用于追溯，实际可执行实验工具统一位于 `tests`。
+推荐入口支持 `python src/recommend.py` 和 `python -m src.recommend` 两种方式。数据检查入口为 `python -m src.data.dataset --config configs/ndp_yield_task.yaml`。已保存的检查点、特征缓存和实验结果沿用原路径。下文提及的 `tests/` 诊断工具和 `docs/` 补充文档未包含在当前目录中。
 
 ## 两种模式
 
@@ -61,7 +49,7 @@ configs 目录仅保留这三个 YAML。每个配置包含完整的 features 设
 当前机器可直接使用：
 
     conda activate test
-    cd /home/hongyuyang_cluster/project/Test/NDP
+    cd /home/hongyuyang_cluster/project/NDP
 
 依赖见 requirements.txt。data.representation 可选 RXNFP、DRFP、Role-aware Morgan；当前三个模板都使用 DRFP，task 产率配置经 Perera/substrate 消融选择，使用完整反应特征（include_conditions: true）。joint 必须设置 features.inputs.include_conditions: false，不能让待生成条件进入固定指纹。yield 模式的 x 全部已观测，可以合法使用完整反应指纹；修改特征设置后需要重新训练并使用新的特征缓存，不能直接配合旧检查点推理。
 
@@ -158,7 +146,7 @@ evaluation:
   finetune_objective: denoising
 ```
 
-这里的 finetune_steps 是推理时局部优化器的更新次数，与 training.max_epochs 独立。训练验证和独立测试均读取这些参数，EMA 权重被冻结时也可以适应；Target 标签只在预测结束后计算指标。training.validation_draws 控制验证的 Context 抽样次数，当前 task 为 5。此功能适用于 yield 和 joint 模型的前向产率查询。recommend.py 也使用适应后的产率头给候选条件评分；连续条件和类别输出头保持冻结。
+这里的 finetune_steps 是推理时局部优化器的更新次数，与 training.max_epochs 独立。训练验证和独立测试均读取这些参数，EMA 权重被冻结时也可以适应；Target 标签只在预测结束后计算指标。training.validation_draws 控制验证的 Context 抽样次数，当前 task 为 5。此功能适用于 yield 和 joint 模型的前向产率查询。src/recommend.py 也使用适应后的产率头给候选条件评分；连续条件和类别输出头保持冻结。
 
 旧线性头检查点仍可加载，缺少 model.yield_head 时按旧结构恢复，保留其原线性适应方式；它不会自动获得新 MLP。新 MLP 和完整反应特征需要重训。旧运行配置没有 finetune 字段时保持关闭，可显式开启并指定独立输出目录，保留已有结果：
 
@@ -167,7 +155,7 @@ evaluation:
       --finetune --finetune-steps 100 --finetune-lr 0.001 \
       --output-dir outputs/suzuki_miyaura_perera/substrate/finetune-eval --gpu 2
 
-`--no-finetune` 关闭适应；`--finetune-prior-strength` 可覆盖约束强度；`--finetune-objective denoising` 使用传统 q(y_true) 去噪适应做对照。recommend.py 支持相同参数，Context 仍通过 --context-rows 指定已观测实验行。
+`--no-finetune` 关闭适应；`--finetune-prior-strength` 可覆盖约束强度；`--finetune-objective denoising` 使用传统 q(y_true) 去噪适应做对照。src/recommend.py 支持相同参数，Context 仍通过 --context-rows 指定已观测实验行。
 直接调用时传入 `model.sample_task(task, context_indices, target_indices, num_samples=32, finetune=True)`。
 未显式传入的微调步数、学习率、先验和目标从检查点 evaluation_cfg 恢复；命令行参数或 API 显式参数可覆盖。
 
@@ -268,7 +256,7 @@ design.json、protocol.json 记录实验设计，screen/leaderboard.csv 和 refi
 
 指定目标产率 90%，生成并排序候选：
 
-    python recommend.py \
+    python -m src.recommend \
       --config checkpoints/buchwald_hartwig_ahneman/random/joint-xy-benchmark/config.yaml \
       --split test --task-index 0 --target-y 0.9 --num-candidates 512 --top-k 5 --gpu 2
 
