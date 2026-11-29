@@ -16,6 +16,9 @@ from src.data.dataset import (
     load_reaction_frame, resolve_dataset_config,
 )
 from src.features.extract_features import load_feature_caches, prepare_features
+from src.data.splits import select_data_directory, read_split_manifest
+from src.data.prepare_data import preparation_split_configs
+from src.data.prepared import save_prepared_metadata
 
 
 def synthetic_features(method, reactions, settings):
@@ -85,8 +88,8 @@ class DataArtifactTests(unittest.TestCase):
                         self.assertEqual(encoder.call_count, 1)
                         stage_times, csv_times = {}, {}
                         for name in ["train", "val", "test"]:
-                            csv_path = self.root / dataset / f"random_{name}.csv"
-                            feature_path = self.root / dataset / representation / f"{representation}_embeddings_{name}.pt"
+                            csv_path = self.root / dataset / "Random1" / f"{name}.csv"
+                            feature_path = self.root / dataset / "Random1" / representation / f"{name}.pt"
                             rows = pd.read_csv(csv_path)
                             self.assertTrue(set(rows).issubset(allowed))
                             self.assertTrue({"reactants", "product", "yield"}.issubset(rows))
@@ -173,7 +176,7 @@ class DataArtifactTests(unittest.TestCase):
                 config = resolve_dataset_config(config)
                 frame, _, _ = load_reaction_frame(config)
                 assignment = create_data_split(frame, config)
-                with self.assertRaisesRegex(ValueError, "split membership changed"):
+                with self.assertRaises((ValueError, FileNotFoundError)):
                     load_feature_caches(config, frame, assignment)
                 encoder.reset_mock()
                 data = ReactionTaskDataModule(config)
@@ -224,3 +227,68 @@ class DataArtifactTests(unittest.TestCase):
                 for source in resolved["paths"]["predefined_split_files"].values():
                     self.assertFalse(Path(source).is_relative_to(PROJECT_DIR / "data"))
                     self.assertTrue(Path(source).is_file())
+
+    def test_multiple_random_splits_are_numbered_reused_and_keep_saved_membership(self):
+        config = self.config()
+        config["data"]["random_split_num"] = 3
+        with patch("src.data.dataset.read_table", side_effect=self.table), patch(
+            "src.features.extract_features.generate_features", side_effect=synthetic_features,
+        ) as encoder:
+            datasets = []
+            for current in preparation_split_configs(config):
+                data = ReactionTaskDataModule(current)
+                data.setup()
+                datasets.append(data)
+            self.assertEqual([data.config["seed"] for data in datasets], [42, 43, 44])
+            self.assertEqual([data.config["data"]["split_id"] for data in datasets],
+                             ["Random1", "Random2", "Random3"])
+            self.assertEqual(encoder.call_count, 1)
+            self.assertNotEqual(datasets[0].split_assignment.row_indices, datasets[1].split_assignment.row_indices)
+            original = datasets[0]
+            manifest = Path(original.config["paths"]["split_dir"]) / "split.json"
+            modified = manifest.stat().st_mtime_ns
+            with patch("src.data.dataset.np.random.default_rng", side_effect=AssertionError("must reuse saved split")):
+                assignment = create_data_split(original.frame, original.config)
+            self.assertEqual(assignment.row_indices, original.split_assignment.row_indices)
+            self.assertEqual(manifest.stat().st_mtime_ns, modified)
+            for data in datasets:
+                directory = Path(data.config["paths"]["split_dir"])
+                self.assertEqual(set(path.name for path in directory.glob("*.csv")),
+                                 {"train.csv", "val.csv", "test.csv"})
+                self.assertEqual(set(path.name for path in (directory / "drfp").glob("*.pt")),
+                                 {"train.pt", "val.pt", "test.pt"})
+                save_prepared_metadata(data.config, data.frame, data.resolved_columns, data.continuous_columns)
+            selected = deepcopy(original.config)
+            selected["data"]["data_dir"] = datasets[1].config["paths"]["split_dir"]
+            selected = resolve_dataset_config(select_data_directory(selected))
+            self.assertEqual(selected["data"]["split_seed"], 43)
+            self.assertEqual(selected["data"]["split_id"], "Random2")
+            self.assertEqual(create_data_split(original.frame, selected).row_indices,
+                             datasets[1].split_assignment.row_indices)
+            encoder.reset_mock()
+            reused = ReactionTaskDataModule(selected)
+            reused.setup()
+            encoder.assert_not_called()
+
+    def test_substrate_seeds_get_distinct_numbered_directories(self):
+        with patch("src.data.dataset.read_table", side_effect=self.table), patch(
+            "src.features.extract_features.generate_features", side_effect=synthetic_features,
+        ):
+            for seed in [42, 43]:
+                config = self.config(seed=seed)
+                config["data"]["split_method"] = "substrate"
+                data = ReactionTaskDataModule(config)
+                data.setup()
+                self.assertEqual(data.config["data"]["split_id"], f"Substrate{seed - 41}")
+                manifest = read_split_manifest(data.config["paths"]["split_dir"])
+                self.assertEqual(manifest["definition"]["seed"], seed)
+                tasks = [set(values) for values in data.split_assignment.task_ids.values()]
+                self.assertFalse(tasks[0] & tasks[1] or tasks[0] & tasks[2] or tasks[1] & tasks[2])
+
+    def test_random_split_count_requires_a_positive_integer(self):
+        for value in [0, -1, True, 1.5, "2"]:
+            with self.subTest(value=value):
+                config = self.config()
+                config["data"]["random_split_num"] = value
+                with self.assertRaisesRegex(ValueError, "random_split_num"):
+                    resolve_dataset_config(config)

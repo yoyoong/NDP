@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import copy
 import hashlib
 import json
@@ -16,13 +15,13 @@ import pandas as pd
 
 if __name__ == "__main__":
     from src.util.bootstrap import configure_cuda_from_cli
-    configure_cuda_from_cli("training")
+    configure_cuda_from_cli("preparation", "configs/data.yaml")
 
 import torch
 from torch.utils.data import DataLoader, Dataset
 
 from ..util.artifacts import ROOT as PROJECT_DIR
-from ..util.utils import lightning_imports, load_config
+from ..util.utils import lightning_imports
 from ..features.extract_features import (
     CACHE_VERSION, feature_row_keys, feature_signature, resolve_feature_config,
 )
@@ -211,7 +210,8 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     Explicit YAML values are retained as overrides, except that random splits
     always disable context and fine-tuning in training, validation and evaluation.
     """
-    resolved = resolve_feature_config(config)
+    from src.data.splits import select_data_directory
+    resolved = resolve_feature_config(select_data_directory(config))
     data = resolved.setdefault("data", {})
     dataset = _dataset_key(str(data.get("dataset")))
     spec = DATASETS[dataset]
@@ -247,6 +247,10 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         axis_spec = task_axes[task_axis]
     data["dataset"] = dataset
     data["split_method"] = split_method
+    data.setdefault("random_split_num", 1)
+    count = data["random_split_num"]
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError("data.random_split_num must be a positive integer")
     if spec.get("predefined_split", False):
         if split_method != default_split_method:
             raise ValueError(
@@ -333,25 +337,33 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         paths.setdefault("processed_data", str(spec["processed_data"]))
     if spec.get("reagent_dictionary") is not None:
         paths.setdefault("reagent_dictionary", str(spec["reagent_dictionary"]))
-    artifact_dir = Path(paths.get("data_root", PROJECT_DIR / "data")) / dataset
-    experiment_dir = Path(paths.get("output_root", PROJECT_DIR / "outputs")) / dataset / split_method
-    checkpoint_dir = Path(paths.get("checkpoint_root", PROJECT_DIR / "checkpoints")) / dataset / split_method
-    paths.setdefault("experiment_dir", str(experiment_dir))
+    data_root = Path(paths.get("data_root", PROJECT_DIR / "data"))
+    paths["data_root"] = str(data_root if data_root.is_absolute() else PROJECT_DIR / data_root)
+    from src.data.splits import split_directory
+    previous_split_id = data.get("split_id", split_method)
+    artifact_dir = split_directory(resolved)
+    data["split_id"] = artifact_dir.name
+    paths["split_dir"] = str(artifact_dir)
+    for key, root in (("experiment_dir", "output_root"), ("output_dir", "output_root"),
+                      ("checkpoint_dir", "checkpoint_root")):
+        base = Path(paths.get(root, PROJECT_DIR / ("checkpoints" if root == "checkpoint_root" else "outputs"))) / dataset
+        if "run_version" in paths and key in paths:
+            continue
+        if key not in paths or Path(paths[key]) in {base / split_method, base / previous_split_id}:
+            paths[key] = str(base / artifact_dir.name)
     paths.pop("embedding_cache", None)
     paths.pop("split_file", None)
     paths.pop("feature_bank", None)
     method = data["representation"]
     # Recompute derived paths even for saved configs using the former layout.
     paths["embedding_caches"] = {
-        name: str(artifact_dir / method / f"{method}_embeddings_{name}.pt")
+        name: str(artifact_dir / method / f"{name}.pt")
         for name in SPLIT_NAMES
     }
     paths["split_csvs"] = {
-        name: str(artifact_dir / f"{split_method}_{name}.csv")
+        name: str(artifact_dir / f"{name}.csv")
         for name in SPLIT_NAMES
     }
-    paths.setdefault("output_dir", str(experiment_dir))
-    paths.setdefault("checkpoint_dir", str(checkpoint_dir))
     resolved.setdefault("evaluation", {}).setdefault(
         "checkpoint", str(Path(paths["checkpoint_dir"]) / "best.ckpt")
     )
@@ -929,7 +941,27 @@ def split_metadata(config: Mapping[str, Any], assignment: SplitAssignment) -> Di
 
 
 def create_data_split(frame: pd.DataFrame, config: Mapping[str, Any]) -> SplitAssignment:
-    """Create an in-memory split; no sidecar JSON is read or written."""
+    """Reuse saved membership, or create a split for a new seed/grouping."""
+    from src.data.splits import saved_split_rows
+    saved = saved_split_rows(config, frame_fingerprint(frame))
+    if saved is not None:
+        if set(saved) != set(SPLIT_NAMES) or any(
+            not isinstance(rows, list) or not rows or any(
+                not isinstance(index, int) or not 0 <= index < len(frame) for index in rows
+            ) or len(rows) != len(set(rows)) for rows in saved.values()
+        ):
+            raise ValueError("Saved split contains invalid row indices")
+        requested, effective = resolve_split_ratios(config)
+        if config["data"].get("predefined_split"):
+            requested = effective = [len(saved[name]) / len(frame) for name in SPLIT_NAMES]
+        groups = {name: set(rows) for name, rows in saved.items()}
+        fallback = not config["data"].get("predefined_split") and requested[1] == 0
+        if (set.union(*groups.values()) != set(range(len(frame)))
+                or groups["train"] & groups["test"] or groups["val"] & groups["test"]
+                or (not groups["val"] <= groups["train"] if fallback else bool(groups["train"] & groups["val"]))):
+            raise ValueError("Saved split violates train/validation/test membership rules")
+        tasks = {name: sorted(frame.iloc[rows].task_id.unique()) for name, rows in saved.items()}
+        return SplitAssignment(saved, tasks, requested, effective)
     if config["data"].get("predefined_split", False):
         if PREDEFINED_SPLIT_COLUMN not in frame:
             raise ValueError(
@@ -1276,9 +1308,45 @@ class ReactionTaskDataModule(pl.LightningDataModule):
     def setup(self, stage: Optional[str] = None) -> None:
         if self.frame is not None:
             return
+        if self.config["data"].get("data_dir"):
+            if self.rebuild_cache:
+                raise ValueError("Rebuild features with python -m src.data.prepare_data --rebuild-features")
+            from src.data.prepared import load_prepared_data
+            frame, resolved, continuous, assignment, embeddings, row_cores = load_prepared_data(self.config)
+            row_indices = assignment.row_indices
+            legacy = False
+        else:
+            frame, resolved, continuous, assignment, embeddings, row_indices, row_cores, legacy = self._prepare_source()
+        self.feature_cache_version = 2 if legacy else CACHE_VERSION
+        frame["__feature_row"] = np.arange(len(frame))
+        if self.config["data"].get("data_dir") and self.config["data"]["split_method"] != "random":
+            minimum = int(self.config["data"].get("min_task_size", 1))
+            filtered = {}
+            for name, indices in row_indices.items():
+                sizes = frame.iloc[indices].groupby("task_id").size()
+                valid = set(sizes[sizes >= minimum].index)
+                filtered[name] = [i for i in indices if frame.at[i, "task_id"] in valid]
+            row_indices = filtered
+            if any(not indices for indices in row_indices.values()):
+                raise ValueError(f"A prepared stage has no tasks with min_task_size={minimum}; lower data.min_task_size")
+            assignment = SplitAssignment(row_indices,
+                {name: sorted(frame.iloc[indices].task_id.unique()) for name, indices in row_indices.items()},
+                assignment.requested_ratios, assignment.effective_ratios)
+        split_frames = {
+            name: frame.iloc[indices].copy()
+            for name, indices in row_indices.items()
+        }
+        self._build_tasks(frame, resolved, continuous, assignment, embeddings, row_indices, row_cores, legacy,
+                          split_frames)
+
+    def _prepare_source(self):
+        """Legacy Python API; public training/evaluation only read prepared data."""
         frame, resolved, continuous = load_reaction_frame(self.config)
         from ..features.extract_features import load_feature_caches, prepare_features
         assignment = create_data_split(frame, self.config)
+        from src.data.splits import save_split_manifest
+        save_split_manifest(self.config, frame_fingerprint(frame), assignment)
+        self.config = resolve_dataset_config(self.config)
         write_processed_splits(self.config, frame, assignment)
         caches = self.config["paths"].get("embedding_caches", {})
         cache_path = Path(caches["train"]) if "train" in caches else None
@@ -1295,17 +1363,17 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             embeddings, row_indices = load_split_embedding_caches(
                 self.config, frame, cores, self.feature_dim, assignment=assignment,
             )
+            row_cores = [cores[task_id] for task_id in frame["task_id"]]
         else:
             payload = prepare_features(self.config, frame=frame, assignment=assignment, overwrite=self.rebuild_cache)
             embeddings, row_indices = load_feature_caches(self.config, frame, assignment, payload=payload)
             feature_ids = dict(zip(payload["row_keys"], payload["row_feature_ids"]))
             row_cores = [payload["reaction_smiles"][feature_ids[key]] for key in frame["__feature_row_key"]]
-        self.feature_cache_version = 2 if legacy else CACHE_VERSION
-        frame["__feature_row"] = np.arange(len(frame))
-        split_frames = {
-            name: frame.iloc[indices].copy()
-            for name, indices in row_indices.items()
-        }
+        return frame, resolved, continuous, assignment, embeddings, row_indices, row_cores, legacy
+
+    def _build_tasks(self, frame, resolved, continuous, assignment, embeddings, row_indices, row_cores,
+                     legacy, split_frames):
+        cores = dict(zip(frame["task_id"], row_cores)) if legacy else None
         categorical = self.config["data"]["categorical_conditions"]
         train_rows = split_frames["train"]
         vocabulary_rows = (
@@ -1491,6 +1559,9 @@ class ReactionTaskDataModule(pl.LightningDataModule):
         return {
             "dataset": self.config["data"]["dataset"],
             "split_method": self.config["data"]["split_method"],
+            "split_id": self.config["data"]["split_id"],
+            "split_seed": int(self.config["data"].get("split_seed", self.config["seed"])),
+            "split_dir": self.config["paths"]["split_dir"],
             "training_unit": "global_task" if global_task else "task",
             "use_context": bool(self.config["data"].get("use_context", True)),
             "batch_size_setting": self.batch_size_setting,
@@ -1569,23 +1640,8 @@ def inspect_data(config: Mapping[str, Any], require_embeddings: bool = False) ->
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Prepare reaction features, export processed train/val/test CSVs and inspect the split"
-    )
-    parser.add_argument("--config", default="configs/ndp_yield_random.yaml")
-    parser.add_argument("--gpu", help="CUDA device visibility, configured before importing PyTorch")
-    parser.add_argument("--cpu", action="store_true", help="Disable CUDA for feature preparation")
-    parser.add_argument(
-        "--require-embeddings",
-        action="store_true",
-        help=(
-            "Compatibility flag; features are always checked and prepared"
-        ),
-    )
-    args = parser.parse_args()
-    data = ReactionTaskDataModule(load_config(args.config))
-    data.setup()
-    print(json.dumps(data.summary(), indent=2, ensure_ascii=False))
+    from src.data.prepare_data import main as prepare_main
+    prepare_main()
 
 
 if __name__ == "__main__":

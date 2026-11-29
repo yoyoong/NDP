@@ -19,6 +19,9 @@ from src.workflow import (
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config",default="configs/ndp_yield_random.yaml")
+    p.add_argument("--data-dir",help="Prepared split directory, e.g. data/buchwald_hartwig_ahneman/Random2")
+    p.add_argument("--representation",choices=["rxnfp","drfp","role_aware_morgan"],
+        help="Override data.representation from the config")
     p.add_argument("--mode",choices=["yield","joint"])
     p.add_argument("--max-epochs","--epochs",dest="max_epochs",type=int,
         help="Total training epochs, including completed epochs when resuming")
@@ -31,23 +34,28 @@ def main():
     p.add_argument("--gpu")
     p.add_argument("--cpu",action="store_true")
     p.add_argument("--fast-dev-run",action="store_true")
-    p.add_argument("--rebuild-features",action="store_true")
     p.add_argument("--no-wandb",action="store_true")
     args=p.parse_args()
     if args.resume and args.init_checkpoint:raise ValueError("Use --resume or --init-checkpoint, not both")
-    c=configuration(args.config,args.mode,for_training=True)
+    c=configuration(args.config,args.mode,for_training=True,
+        data_dir=args.data_dir,representation=args.representation)
+    train_split(c,args)
+
+
+def train_split(c,args):
+    from src.data.splits import split_identity
     if args.max_epochs is not None:
         if args.max_epochs<1:raise ValueError("--max-epochs must be positive")
         c["training"]["max_epochs"]=args.max_epochs
     if args.no_wandb:c.setdefault("logging",{}).setdefault("wandb",{})["enabled"]=False
     if args.fast_dev_run:c.setdefault("logging",{}).setdefault("wandb",{})["enabled"]=False
     c["training"].setdefault("validation_seed",int(c["seed"]))
-    paths=run_paths(c,args)
     seed_everything(int(c["training"].get("seed", c["seed"])))
     torch.set_float32_matmul_precision("high")
     torch.set_num_threads(int(c["training"].get("cpu_threads",4)))
     device=torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
-    data=prepare(c,rebuild_cache=args.rebuild_features)
+    data=prepare(c)
+    paths=run_paths(c,args)
     model=build_model(c,data).to(device)
     if args.init_checkpoint:
         source=type(model).load_from_checkpoint(args.init_checkpoint)
@@ -70,6 +78,8 @@ def main():
     payload={}
     if args.resume:
         payload=torch.load(paths.last,map_location=device,weights_only=False)
+        if payload.get("split_identity") is not None and payload["split_identity"]!=split_identity(c):
+            raise ValueError("Resume checkpoint was trained on a different data.data_dir")
         source=type(model).load_from_checkpoint(paths.last)
         for key in ["model_cfg","diffusion_cfg","vocab_sizes","categorical_names","continuous_dim","rxnfp_dim","preprocessing","context_ratios","min_context"]:
             if source.hparams[key]!=model.hparams[key]:
@@ -90,6 +100,7 @@ def main():
     total=start_epoch+1 if args.fast_dev_run else c["training"]["max_epochs"]
     every=c["training"]["check_val_every_n_epoch"]
     batch_tasks=int(c["training"].get("task_batch_size",1))
+    print(f"Data={c['data']['data_dir']}; representation={c['data']['representation']}",flush=True)
     print(f"Mode={model.mode}; device={device}; train/val/test={data.split_row_counts}; "
           f"epochs={start_epoch}/{total}",flush=True)
     print(f"Checkpoints: {paths.checkpoints}; outputs: {paths.output}; version: {paths.version or 'base'}",flush=True)
@@ -104,9 +115,9 @@ def main():
     try:
         with TrainingProgress(total,start_epoch,c["training"].get("enable_progress_bar",True)) as progress:
             for epoch in range(start_epoch+1,total+1):
-                progress.start_epoch(epoch)
+                progress.start_epoch(epoch,batches)
                 def on_update(update,running_loss):
-                    progress.training_update(update,batches,running_loss,step+update)
+                    progress.training_update(update,running_loss,step+update)
                     if (step+update)%c["training"].get("log_every_n_steps",1)==0:
                         for logger in loggers:
                             logger.log_metrics({"train/loss":running_loss,"epoch":epoch,
@@ -125,11 +136,11 @@ def main():
                     for logger in loggers:logger.log_metrics({"val/r2":score,"epoch":epoch},step=step)
                     if improved:
                         ema.save_checkpoint(paths.weight("best.ckpt"),epoch=epoch,step=step,
-                            best_validation_r2=stopper.best,config=c)
+                            best_validation_r2=stopper.best,config=c,split_identity=split_identity(c))
                         save_run_config(c,paths,selected=True)
                     model.save_checkpoint(paths.last,epoch=epoch,step=step,best_validation_r2=stopper.best,
                         early_stopping_wait=stopper.wait,wandb_run_id=wandb_id,
-                        optimizer=optimizer.state_dict(),ema_state_dict=ema.state_dict(),config=c,
+                        optimizer=optimizer.state_dict(),ema_state_dict=ema.state_dict(),config=c,split_identity=split_identity(c),
                         rng_state=torch.get_rng_state(),
                         cuda_rng_state=torch.cuda.get_rng_state() if device.type=="cuda" else None)
                 progress.finish_epoch(loss,step,score,stopper.best)
@@ -141,6 +152,9 @@ def main():
     print(f"Best checkpoint: {paths.weight('best.ckpt')}; val/r2={stopper.best:.6f}",flush=True)
     print(f"Last checkpoint: {paths.last}",flush=True)
     print(f"Evaluate: python evaluate.py --config {quote(str(paths.weight('config.yaml')))}",flush=True)
+    return {"split_id":c["data"]["split_id"],"seed":int(c["seed"]),
+            "data_dir":c["data"]["data_dir"],
+            "config":str(paths.weight("config.yaml")),"checkpoint":str(paths.weight("best.ckpt"))}
 
 
 if __name__ == "__main__":

@@ -8,12 +8,10 @@ logging:
     name: buchwald_hartwig_ahneman.substrate.joint
     mode: online
 
-# Group tasks by substrate, catalyst, etc.; use task + task_fields for custom groups.
+# Select an already prepared task split via data.data_dir.
 data:
-  dataset: suzuki_miyaura_perera
+  data_dir: /home/hongyuyang_cluster/project/NDP/data/suzuki_miyaura_perera/Substrate1
   representation: drfp
-  split_method: substrate
-  split_ratios: [0.7, 0.15, 0.15]
   min_task_size: 10
   use_context: true
   context_percentages: [0, 5, 10, 20]
@@ -21,42 +19,6 @@ data:
   train_only_categorical_vocab: true
   task_batch_size: 1
   num_workers: 0
-
-# Self-contained feature settings; null condition lists follow the selected dataset schema.
-features:
-  categorical_conditions: null
-  continuous_conditions: null
-  inputs:
-    include_conditions: false
-    agent_columns: [reagent, catalyst, ligand, base, solvent, additive]
-    smiles_mappings: {}
-  condition_embedding_dims:
-    electrophile: 64
-    reagent: 64
-    catalyst: 64
-    ligand: 64
-    base: 64
-    solvent: 64
-    additive: 64
-  rxnfp:
-    embedding_dim: 256
-    model_name: bert_ft
-    input_format: precursors
-    batch_size: 32
-    force_cpu: true
-  drfp:
-    n_bits: 2048
-    radius: 3
-    min_radius: 0
-    rings: true
-    include_hydrogens: false
-    root_central_atom: true
-    batch_size: 256
-  role_aware_morgan:
-    radius: 2
-    n_bits: 2048
-    count_clip: 50
-    use_chirality: true
 
 model:
   yield_head: mlp

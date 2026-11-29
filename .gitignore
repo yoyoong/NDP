@@ -23,6 +23,7 @@ wandb/
 checkpoints/
 outputs/
 data/**/.prepare.lock
+data/**/split.json
 data/**/.*.tmp
 
 # model

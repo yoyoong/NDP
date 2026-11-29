@@ -12,7 +12,6 @@ import math
 import os
 from pathlib import Path
 import sys
-import time
 
 import numpy as np
 import pandas as pd
@@ -29,8 +28,19 @@ from .util.utils import lightning_imports, load_config, save_config
 
 
 # Run configuration, preprocessing, and checkpoint loading.
-def configuration(path,mode=None,*,for_training=False):
-    config=resolve_dataset_config(load_config(path))
+def configuration(path,mode=None,*,for_training=False,data_dir=None,representation=None):
+    """Select the same prepared directory for training and evaluation."""
+    config=load_config(path)
+    for key,value in (("data_dir",data_dir),("representation",representation)):
+        if value is not None:
+            config.setdefault("data",{})[key]=value
+    if not config.get("data",{}).get("data_dir"):
+        raise ValueError("Set data.data_dir to a prepared split, e.g. data/buchwald_hartwig_ahneman/Random1; "
+                         "prepare it first with python -m src.data.prepare_data --config configs/data.yaml")
+    config=resolve_dataset_config(config)
+    minimum=config["data"].get("min_task_size",1)
+    if isinstance(minimum,bool) or not isinstance(minimum,int) or minimum<1:
+        raise ValueError("data.min_task_size must be a positive integer")
     if config.get("model",{}).get("yield_head")=="mlp":
         config.setdefault("evaluation",{}).setdefault("finetune_prior_strength",0.0)
         config["evaluation"].setdefault("finetune_objective","trajectory")
@@ -71,8 +81,8 @@ def configuration(path,mode=None,*,for_training=False):
             raise ValueError("Joint generation requires features.inputs.include_conditions: false; "
                              "unknown reaction conditions must not enter the fixed fingerprint")
         if for_training and config["data"]["split_method"]=="random":
-            raise ValueError("Joint training requires a task split; use configs/ndp_joint.yaml "
-                             "with split_method: substrate, catalyst, or task")
+            raise ValueError("Joint training requires data.data_dir to select a prepared "
+                             "substrate, catalyst, or other task split")
         unsupported=set(config["data"]["categorical_conditions"])-{"ligand","base","solvent","additive","reagent","catalyst"}
         if unsupported:
             raise ValueError(f"Joint condition generation keeps substrates fixed; remove substrate targets {sorted(unsupported)} or use a substrate split")
@@ -85,8 +95,11 @@ def configuration(path,mode=None,*,for_training=False):
 
 
 def prepare(config,preprocessing=None,*,rebuild_cache=False):
+    if not config.get("data",{}).get("data_dir"):
+        raise ValueError("Training/evaluation requires data.data_dir; run src.data.prepare_data first")
     data=ReactionTaskDataModule(config,preprocessing=preprocessing,rebuild_cache=rebuild_cache)
     data.setup()
+    config.update(data.config)
     return data
 
 
@@ -114,6 +127,20 @@ def load_run(config_path,checkpoint=None,device="cpu"):
         torch.set_float32_matmul_precision(precision)
     checkpoint=checkpoint or config["evaluation"]["checkpoint"]
     model=NeuralDiffusionProcess.load_from_checkpoint(checkpoint,map_location="cpu").to(device).eval()
+    from src.data.splits import split_identity
+    checkpoint_data=torch.load(checkpoint,map_location="cpu",weights_only=False)
+    saved_identity=checkpoint_data.get("split_identity")
+    saved_config=checkpoint_data.get("config")
+    if saved_identity is None and isinstance(saved_config,dict):
+        saved_config=deepcopy(saved_config)
+        saved_config.get("evaluation",{}).pop("embedding_dir",None)
+        saved_identity=split_identity(resolve_dataset_config(saved_config))
+    if isinstance(saved_config,dict) and saved_config["data"].get("min_task_size",1)!=config["data"].get("min_task_size",1):
+        raise ValueError("data.min_task_size differs from the checkpoint's training configuration")
+    del checkpoint_data
+    if saved_identity is not None and saved_identity!=split_identity(config):
+        raise ValueError("data.data_dir does not match the checkpoint's training split; "
+                         "select its corresponding checkpoint and saved config")
     if config["diffusion"]["mode"]!=model.mode:
         raise ValueError("Checkpoint diffusion mode differs from config")
     data=prepare(config,model.preprocessing)
@@ -233,47 +260,61 @@ class ValidationStopper:
 
 
 class TrainingProgress:
-    """Refresh one training line, including batch and validation progress."""
+    """Reuse the training line across epochs, like Lightning's default bar."""
     def __init__(self, total, initial=0, enabled=True, stream=None):
-        self.bar = tqdm(total=total, initial=initial, unit="epoch", desc="Training",
-                        dynamic_ncols=True, disable=not enabled, file=stream or sys.stderr,
-                        mininterval=.2)
+        self.total, self.epoch = total, initial
+        self.enabled, self.stream = enabled, stream or sys.stderr
+        self.bar = None
+        self.validation_bar = None
         self.metrics = {}
-        self.last_refresh = 0.0
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
-        self.bar.close()
+        self.close()
 
-    def refresh(self, **metrics):
-        self.metrics.update(metrics)
+    def close(self):
+        self._close_validation()
+        if self.bar is not None:
+            self.bar.close()
+
+    def _close_validation(self):
+        if self.validation_bar is not None:
+            self.validation_bar.close()
+            self.validation_bar = None
+
+    def start_epoch(self, epoch, batches):
+        self._close_validation()
+        self.epoch = epoch
+        description = f"Epoch {epoch}/{self.total} [train]"
+        if self.bar is None:
+            self.bar = tqdm(total=batches, unit="batch", desc=description,
+                            dynamic_ncols=True, disable=not self.enabled, file=self.stream,
+                            mininterval=.2, position=0, leave=True)
+        else:
+            self.bar.set_description(description, refresh=False)
+            self.bar.reset(total=batches)
+
+    def training_update(self, batch, loss, step):
+        self.metrics.update({"train/loss":f"{loss:.5f}", "step":step})
         self.bar.set_postfix(self.metrics, refresh=False)
-        now = time.monotonic()
-        if now - self.last_refresh >= .2:
-            self.bar.refresh()
-            self.last_refresh = now
-
-    def start_epoch(self, epoch):
-        self.metrics.pop("validation", None)
-        self.metrics.pop("batch", None)
-        self.bar.set_description(f"Epoch {epoch}/{self.bar.total}", refresh=False)
-        self.refresh(phase="train")
-
-    def training_update(self, batch, batches, loss, step):
-        self.refresh(phase="train", batch=f"{batch}/{batches}", **{"train/loss":f"{loss:.5f}", "step":step})
+        self.bar.update(batch - self.bar.n)
 
     def validation_update(self, completed, count):
-        self.refresh(phase="val", validation=f"{completed}/{count}")
+        if self.validation_bar is None:
+            self.bar.refresh()
+            self.validation_bar = tqdm(total=count, unit="task",
+                desc=f"Epoch {self.epoch}/{self.total} [val]", dynamic_ncols=True,
+                disable=not self.enabled, file=self.stream, mininterval=.2, position=1, leave=False)
+        self.validation_bar.update(completed - self.validation_bar.n)
 
     def finish_epoch(self, loss, step, score=None, best=None):
-        metrics = {"train/loss":f"{loss:.5f}", "step":step}
+        self.metrics.update({"train/loss":f"{loss:.5f}", "step":step})
         if score is not None:
-            metrics["val/r2"] = f"{score:.5f}"
-            metrics["best"] = f"{best:.5f}"
-        self.refresh(**metrics)
-        self.bar.update(1)
+            self.metrics.update({"val/r2":f"{score:.5f}", "best":f"{best:.5f}"})
+        self._close_validation()
+        self.bar.set_postfix(self.metrics)
 
 
 # Epoch traversal and optimizer updates.

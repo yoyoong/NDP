@@ -1,0 +1,151 @@
+"""Persistent identities and directories for independently trained data splits."""
+from __future__ import annotations
+
+from copy import deepcopy
+import fcntl
+import hashlib
+import json
+from pathlib import Path
+import re
+
+from src.util.artifacts import ROOT, local_path
+
+
+STAGES = ("train", "val", "test")
+SOURCE_PATHS = ("raw_data", "processed_data", "reagent_dictionary", "predefined_split_files")
+
+
+def split_definition(config):
+    data = config["data"]
+    if data.get("data_dir"):
+        return read_split_manifest(data["data_dir"])["definition"]
+    return {
+        "dataset": data["dataset"], "split_method": data["split_method"],
+        "seed": int(config["seed"]), "task_fields": list(data["task_fields"]),
+        "min_task_size": int(data.get("min_task_size", 1)),
+        "split_ratios": None if data.get("predefined_split") else list(data["split_ratios"]),
+        "categorical_conditions": list(data["categorical_conditions"]),
+        "continuous_conditions": list(data["continuous_conditions"]),
+        "processor": data["processor"], "sheet_name": data["sheet_name"],
+        "columns": data["columns"],
+        "source_paths": {key: config["paths"][key] for key in SOURCE_PATHS if key in config["paths"]},
+    }
+
+
+def split_identity(config):
+    return hashlib.sha256(json.dumps(split_definition(config), sort_keys=True).encode()).hexdigest()
+
+
+def read_split_manifest(directory):
+    path = Path(directory) / "split.json"
+    with path.open(encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    if (not isinstance(manifest, dict) or manifest.get("version") != 1
+            or not isinstance(manifest.get("definition"), dict)):
+        raise ValueError(f"Invalid split manifest: {path}")
+    expected = hashlib.sha256(json.dumps(manifest["definition"], sort_keys=True).encode()).hexdigest()
+    if manifest.get("identity") != expected:
+        raise ValueError(f"Split identity does not match its definition: {path}")
+    return manifest
+
+
+def split_directory(config):
+    """Find an existing matching split, otherwise suggest the next free number."""
+    if config["data"].get("data_dir"):
+        return Path(config["data"]["data_dir"])
+    root = Path(config["paths"].get("data_root", ROOT / "data")) / config["data"]["dataset"]
+    prefix = config["data"]["split_method"].capitalize()
+    identity = split_identity(config)
+    selected = config["paths"].get("split_dir")
+    if selected:
+        candidate = Path(selected)
+        if candidate.parent == root and (candidate / "split.json").is_file():
+            if read_split_manifest(candidate)["identity"] == identity:
+                return candidate
+    numbers = []
+    if root.is_dir():
+        for path in sorted(root.iterdir()):
+            match = re.fullmatch(re.escape(prefix) + r"([1-9]\d*)", path.name)
+            if not match or not path.is_dir():
+                continue
+            numbers.append(int(match[1]))
+            if (path / "split.json").is_file() and read_split_manifest(path)["identity"] == identity:
+                return path
+    return root / f"{prefix}{max(numbers, default=0) + 1}"
+
+
+def saved_split_rows(config, frame_fingerprint):
+    directory = split_directory(config)
+    if not (directory / "split.json").is_file():
+        return None
+    manifest = read_split_manifest(directory)
+    if manifest["frame_fingerprint"] != frame_fingerprint:
+        raise ValueError(f"Source data changed for saved split {directory}; preserve it and use a new source path, "
+                         "or remove this split directory to regenerate it")
+    return manifest["row_indices"]
+
+
+def save_split_manifest(config, frame_fingerprint, assignment):
+    """Reserve a numbered directory under a lock before any CSV or tensor writes."""
+    from src.features.extract_features import atomic_write
+
+    root = local_path(Path(config["paths"].get("data_root", ROOT / "data")) / config["data"]["dataset"])
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".prepare.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        directory = split_directory(config)
+        path = directory / "split.json"
+        if path.is_file():
+            manifest = read_split_manifest(directory)
+            if (manifest["frame_fingerprint"] != frame_fingerprint
+                    or manifest["row_indices"] != assignment.row_indices):
+                raise ValueError(f"Saved split does not match the current source rows: {directory}")
+        else:
+            manifest = {"version": 1, "identity": split_identity(config),
+                        "definition": split_definition(config), "frame_fingerprint": frame_fingerprint,
+                        "row_indices": assignment.row_indices}
+            atomic_write(path, lambda temporary: temporary.write_text(
+                json.dumps(manifest, indent=2), encoding="utf-8"))
+    config["paths"]["split_dir"] = str(directory)
+    return directory
+
+
+def select_data_directory(config):
+    """Resolve a prepared split shared by training and evaluation."""
+    if "embedding_dir" in config.get("evaluation", {}):
+        raise ValueError("Replace evaluation.embedding_dir with data.data_dir pointing to the split directory")
+    selected = config.get("data", {}).get("data_dir")
+    if not selected:
+        return config
+    result = deepcopy(config)
+    directory = Path(selected).expanduser()
+    if not directory.is_absolute():
+        directory = ROOT / directory
+    directory = local_path(directory)
+    if not (directory / "split.json").is_file():
+        raise FileNotFoundError(f"Prepared split not found: {directory}/split.json. "
+                                "Run python -m src.data.prepare_data --config configs/data.yaml first; "
+                                "data.data_dir must stop at Random1/Substrate1, before the feature directory")
+    manifest = read_split_manifest(directory)
+    definition = manifest["definition"]
+    prepared = manifest.get("prepared")
+    if not prepared or prepared.get("version") != 1:
+        raise ValueError(f"{directory} needs preparation metadata. "
+                         "Run python -m src.data.prepare_data --config configs/data.yaml first")
+    result["features"] = deepcopy(prepared["features"])
+    result["data"]["dataset"] = definition["dataset"]
+    result["data"]["predefined_split"] = definition["split_ratios"] is None
+    result["data"]["split_seed"] = definition["seed"]
+    result["data"]["split_min_task_size"] = definition["min_task_size"]
+    for key in ("split_method", "task_fields", "categorical_conditions",
+                "continuous_conditions", "processor", "sheet_name", "columns"):
+        result["data"][key] = deepcopy(definition[key])
+    if definition["split_ratios"] is not None:
+        result["data"]["split_ratios"] = definition["split_ratios"]
+    paths = result.setdefault("paths", {})
+    for key in SOURCE_PATHS:
+        paths.pop(key, None)
+    paths.update(deepcopy(definition["source_paths"]))
+    result["paths"].update(data_root=str(directory.parent.parent), split_dir=str(directory))
+    result["data"]["data_dir"] = str(directory)
+    return result

@@ -1,8 +1,4 @@
-"""Feature settings, reaction inputs and automatic feature preparation for R-DNP.
-
-Training and evaluation prepare the selected representation from current source
-chemistry. Valid fingerprints are reused; missing/stale vectors are regenerated.
-"""
+"""Feature settings, reaction inputs and cache preparation used by prepare_data."""
 from __future__ import annotations
 
 import copy
@@ -23,7 +19,7 @@ import yaml
 
 from ..util.artifacts import ROOT
 
-DEFAULT_CONFIG = ROOT / "configs" / "ndp_yield_random.yaml"
+DEFAULT_CONFIG = ROOT / "configs" / "data.yaml"
 METHODS = ("rxnfp", "drfp", "role_aware_morgan")
 CACHE_VERSION = 4
 
@@ -79,7 +75,7 @@ def feature_signature(config):
 
 
 def extraction_hint(config):
-    return "Start training or evaluation again to prepare features from the current data and settings."
+    return "Run python -m src.data.prepare_data --config configs/data.yaml to prepare or repair the data."
 
 
 def feature_row_keys(frame, config):
@@ -110,15 +106,15 @@ def _split_metadata(config, assignment):
     return {
         "split_method": config["data"]["split_method"],
         "task_fields": list(config["data"]["task_fields"]),
-        "min_task_size": int(config["data"].get("min_task_size", 1)),
-        "seed": int(config["seed"]),
+        "min_task_size": int(config["data"].get("split_min_task_size", config["data"].get("min_task_size", 1))),
+        "seed": int(config["data"].get("split_seed", config["seed"])),
         "requested_ratios": assignment.requested_ratios,
         "effective_ratios": assignment.effective_ratios,
     }
 
 
-def _load_bank(config, split):
-    path = Path(config["paths"]["embedding_caches"][split])
+def _load_bank(config, split, *, path=None):
+    path = Path(config["paths"]["embedding_caches"][split] if path is None else path)
     if not path.is_file():
         raise FileNotFoundError(f"{split} feature cache not found: {path}. {extraction_hint(config)}")
     payload = torch.load(path, map_location="cpu", weights_only=False)
@@ -137,11 +133,12 @@ def _load_bank(config, split):
     return payload
 
 
-def load_feature_caches(config, frame, assignment, *, payload=None):
+def load_feature_caches(config, frame, assignment, *, payload=None, return_reactions=False):
     """Validate stage membership and align cached vectors with model rows."""
     keys = frame["__feature_row_key"].tolist()
     if payload is None:
         lookup, embeddings = {}, {}
+        reactions = [None] * len(frame)
         for name, indices in assignment.row_indices.items():
             bank = _load_bank(config, name)
             if (bank.get("split_metadata") != _split_metadata(config, assignment)
@@ -150,6 +147,9 @@ def load_feature_caches(config, frame, assignment, *, payload=None):
                 raise ValueError(f"Stale {name} feature cache; split membership changed. {extraction_hint(config)}")
             lookup.update(zip(bank["row_keys"], bank["row_feature_ids"]))
             embeddings.update(bank["embeddings"])
+            if return_reactions:
+                for index, key in zip(indices, bank["row_feature_ids"]):
+                    reactions[index] = bank["reaction_smiles"].get(key)
     else:
         lookup = dict(zip(payload["row_keys"], payload["row_feature_ids"]))
         embeddings = payload["embeddings"]
@@ -166,6 +166,12 @@ def load_feature_caches(config, frame, assignment, *, payload=None):
         checked[key] = value.float()
     vectors = {name: {index: checked[lookup[keys[index]]] for index in indices}
                for name, indices in assignment.row_indices.items()}
+    if return_reactions:
+        if payload is not None:
+            reactions = [payload["reaction_smiles"].get(lookup[key]) for key in keys]
+        if any(not isinstance(value, str) or not value for value in reactions):
+            raise ValueError(f"Feature caches lack reaction inputs. {extraction_hint(config)}")
+        return vectors, assignment.row_indices, reactions
     return vectors, assignment.row_indices
 
 
@@ -265,7 +271,7 @@ def build_reaction_inputs(frame, config):
         warnings.warn(
             f"{len(unresolved)} condition labels are not SMILES ({examples}). "
             "They remain categorical inputs; molecules already in reaction SMILES are retained. "
-            "To add their molecular structures, set features.inputs.smiles_mappings in the model configuration.",
+            "To add their molecular structures, set features.inputs.smiles_mappings in configs/data.yaml.",
             stacklevel=2,
         )
     return records
@@ -343,6 +349,28 @@ def prepare_features(config, *, frame=None, assignment=None, overwrite=False):
                         embeddings[key] = value
                     elif key in unique:
                         damaged.add(name)
+        # Different partitions can share molecular vectors. Reuse compatible
+        # siblings so Random2 does not encode the whole dataset a second time.
+        if not overwrite and set(unique) - set(embeddings):
+            dataset_dir = directory.parent.parent
+            for sibling in sorted(dataset_dir.iterdir()):
+                if sibling == directory.parent or not (sibling / "split.json").is_file():
+                    continue
+                for name in paths:
+                    path = sibling / method / f"{name}.pt"
+                    if not path.is_file():
+                        continue
+                    try:
+                        bank = _load_bank(config, name, path=path)
+                    except (EOFError, OSError, ValueError, TypeError, RuntimeError, pickle.UnpicklingError):
+                        continue
+                    for key, value in bank["embeddings"].items():
+                        if (key in unique and bank["reaction_smiles"].get(key) == unique[key]
+                                and isinstance(value, torch.Tensor) and value.shape == (dimension,)
+                                and torch.isfinite(value).all()):
+                            embeddings[key] = value
+                if not set(unique) - set(embeddings):
+                    break
         missing = sorted(set(unique) - set(embeddings))
         if missing:
             print(f"[features] {method}: extracting {len(missing)} current reaction fingerprints", flush=True)

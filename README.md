@@ -13,7 +13,9 @@ src/
   features/                      RXNFP、DRFP、Morgan 和特征缓存
   models/                        模型、注意力、扩散及 Context 微调
   data/
-    dataset.py                   数据读取、预处理、任务划分与 DataModule
+    prepare_data.py              批量划分数据并生成三种特征的独立入口
+    prepared.py                  读取已准备 CSV、特征及行对应关系
+    dataset.py                   原始数据适配、任务构建与 DataModule
     uspto.py                     USPTO grams/subgrams 的分词 SMILES 和产率适配
   metrics/
     regression.py                R²、误差及不确定性指标
@@ -24,9 +26,11 @@ src/
 
 原 runtime.py、training.py、evaluation.py 和 workflow.py 的公共流程已合并至 `src/workflow.py`；它同时服务训练和推理。根目录保留三个命令行入口，指标与绘图实现在 `src/metrics`。公共流程不导入命令行脚本，训练验证与独立评估共享采样协议及重复预测汇总。
 
+`src/workflow.py` 不全是训练代码：`configuration`、`prepare`、`build_model`、`load_run` 负责公共配置、数据和模型准备；`train_epoch`、检查点路径、日志、进度条和早停服务训练；`evaluate_task`、`evaluate`、`validation` 和设备搬移负责共享采样与评分。`evaluate.py`、`evaluate_joint.py` 和 `src/recommend.py` 也依赖其中的函数。可以把训练专用函数移入 `train.py`，但整份合并会让评估和推荐反向依赖训练入口及其 CUDA 启动行为，因此保留公共模块更合适。
+
 项目使用 Python 命名空间包，不创建 `__init__.py` 或 `__main__.py`；导入直接指向具体模块，例如 `src.data.dataset`、`src.models.model`。CUDA 启动设置先于 PyTorch 导入执行，后续目录约定记录在 `AGENTS.md`。
 
-推荐入口支持 `python src/recommend.py` 和 `python -m src.recommend` 两种方式。数据检查入口为 `python -m src.data.dataset --config configs/ndp_yield_task.yaml`，同样会生成所需划分和特征。数据文件使用下文的统一目录规则。下文提及的旧诊断工具和 `docs/` 补充文档未包含在当前目录中。
+推荐入口支持 `python src/recommend.py` 和 `python -m src.recommend` 两种方式。数据准备入口为 `python -m src.data.prepare_data --config configs/data.yaml`，也支持直接运行 `python src/data/prepare_data.py`；`python -m src.data.dataset` 转发到同一准备流程。数据文件使用下文的统一目录规则。下文提及的旧诊断工具和 `docs/` 补充文档未包含在当前目录中。
 
 ## 两种模式
 
@@ -36,9 +40,9 @@ src/
 | configs/ndp_yield_task.yaml | 产率 y | 任务划分；使用同一任务的少量 Context 实验预测产率 |
 | configs/ndp_joint.yaml | 类别条件、连续条件、产率 | 仅任务划分；前向预测、给定目标产率生成条件、联合生成 (x,y) |
 
-configs 目录仅保留这三个 YAML。每个配置包含完整的 features 设置，无需加载独立特征配置文件；列表统一写为行内形式，例如 split_ratios: [0.7, 0.15, 0.15]。训练保存的 config.yaml 也使用相同列表格式。
+configs/data.yaml 统一保存数据集列表、划分规则及完整 features 设置；三个模型 YAML 通过 data.data_dir 选择划分，通过 data.representation 选择特征。训练保存的 config.yaml 自动记录所选数据的元数据和实际特征参数。
 
-两个 task 配置默认按底物划分，可修改 data.split_method 为 catalyst 等任务分组；联合扩散的新训练会拒绝 random 划分，包括命令行 --mode joint 覆盖。已保存的历史 joint/random 模型仍可读取和评价。
+两个 task 配置默认选择 Substrate1，可在准备配置中设置 catalyst 等任务分组，再将 data.data_dir 指向生成的目录；联合扩散的新训练会拒绝 random 划分，包括命令行 --mode joint 覆盖。已保存的历史 joint/random 模型仍可读取和评价。
 
 旧的 mean/residual/joint 训练阶段已移除；这里的 joint 指 x、y 联合扩散。
 
@@ -51,30 +55,44 @@ configs 目录仅保留这三个 YAML。每个配置包含完整的 features 设
     conda activate test
     cd /home/hongyuyang_cluster/project/NDP
 
-依赖见 requirements.txt。data.representation 可选 RXNFP、DRFP、Role-aware Morgan；当前三个模板都使用 DRFP，task 产率配置经 Perera/substrate 消融选择，使用完整反应特征（include_conditions: true）。joint 必须设置 features.inputs.include_conditions: false，不能让待生成条件进入固定指纹。yield 模式的 x 全部已观测，可以合法使用完整反应指纹；修改特征设置后需要重新训练并使用新的特征缓存，不能直接配合旧检查点推理。
+依赖见 requirements.txt。先运行独立的数据准备脚本，再训练：
 
+    python -m src.data.prepare_data --config configs/data.yaml --cpu
+
+默认一次处理 Perera、Ahneman、Neves、Rinehart、Nielsen 五个数据集，为每个编号划分生成 RXNFP、DRFP、Role-aware Morgan 三种特征。data.dataset 可写单个名称或列表，data.split_method 也可写单个方法或 [random, substrate] 等列表。任务训练前应先准备相应任务划分。
+
+三个模型模板仅保留 data.data_dir、representation 和任务/Context 加载参数。random 模板默认选 Ahneman/Random1 的 role_aware_morgan，两个 task 模板默认选 Perera/Substrate1 的 drfp。特征输入设置来自所选划分的元数据；默认 include_conditions: false，适用于产率与联合条件生成。调整特征参数需要重新运行准备脚本，历史使用 include_conditions: true 的检查点需保留原特征设置。
 训练从 train 数据更新参数，按 val 选择 EMA checkpoint；validation 比例非零时 val 独立划分，为零时按下述规则复用训练子集。不使用 test 选模型：
 
     python train.py --config configs/ndp_yield_random.yaml --gpu 2 --run-name my-yield-random
     python train.py --config configs/ndp_yield_task.yaml --gpu 2 --run-name my-yield-task
     python train.py --config configs/ndp_joint.yaml --gpu 2 --run-name my-joint
 
+`--data-dir` 覆盖配置中的 data.data_dir，目录停在 Random1/Substrate1 等编号层；`--representation` 选择该目录下已生成的 rxnfp、drfp 或 role_aware_morgan。一次训练命令只训练明确选择的一份划分，例如：
+
+    python train.py --config configs/ndp_yield_random.yaml \
+      --data-dir data/buchwald_hartwig_neves/Random2 --representation drfp \
+      --gpu 2 --run-name neves-random2
+
 training.max_epochs 控制训练总轮数，training.check_val_every_n_epoch 控制每隔多少轮验证，与原项目同名；最后一轮总会验证。当前分别为：random 产率 500 轮/每 25 轮验证，task 产率 100 轮/每 100 轮验证，joint 1500 轮/每 50 轮验证。task 的 100 轮来自本次最多 600 轮训练中的验证集选择，不能直接推广为其他数据集的最佳轮数。旧配置中的 validate_every_n_epochs 仍可读取。
 
-训练与验证在同一行动态刷新进度条，显示 epoch、当前批次、train/loss、val/r2 和最佳 R²，不逐轮打印日志。training.enable_progress_bar: false 可关闭进度条。training.patience 按验证次数计算早停，默认 50；null 关闭早停。模型选择仍使用 EMA 模型的验证 R²。
+进度条参考 ReactBridge 使用的 Lightning 默认行为：训练始终复用同一行，切换 epoch 时重置本轮 batch 进度并更新 epoch 编号，显示 train/loss 和累计 step。验证时在下一行临时显示独立进度条，以验证任务数为总量；验证结束后清除该行，并把 val/r2 和最佳 R² 更新到训练条上。训练结束后保留最终一行。training.enable_progress_bar: false 可关闭两类进度条。training.patience 按验证次数计算早停，默认 50；null 关闭早停。模型选择仍使用 EMA 模型的验证 R²。
 
 日志沿用原项目的 logging.wandb 配置，默认 enabled: false；关闭时不生成本地训练日志文件。需要 W&B 时设为 true，可设置 project、name、mode 等字段；--no-wandb 强制关闭。training.log_every_n_steps 控制记录频率。
 
 random 的一个 epoch 会打乱并遍历所有训练行，按 max_target_points 分块；task 的一个 epoch 会打乱并遍历所有训练任务，每个任务随机抽取一次互斥的 Context/Target episode。task_batch_size 控制一次更新累积多少个行块或任务 episode；尾批保留。任务中的 Target 仍限制为 max_target_points，并非每轮遍历该任务的全部实验。
 
---max-epochs（也可写 --epochs）覆盖训练总轮数；--cpu 使用 CPU。--fast-dev-run 只运行一个截断的 epoch，最多两次更新后验证，并关闭 W&B。--rebuild-features 强制重新生成特征；--init-checkpoint 使用兼容的直接扩散权重初始化新运行。diffusion.steps 是扩散时间步数，与训练 epoch 独立。
+--max-epochs（也可写 --epochs）覆盖训练总轮数；--cpu 使用 CPU。--fast-dev-run 只运行一个截断的 epoch，最多两次更新后验证，并关闭 W&B。准备脚本的 --rebuild-features 强制重新生成特征；--init-checkpoint 使用兼容的直接扩散权重初始化新运行。diffusion.steps 是扩散时间步数，与训练 epoch 独立。
 
 恢复时传入对应运行保存的配置；--max-epochs 包含已经完成的轮数：
 
     python train.py --config checkpoints/buchwald_hartwig_ahneman/substrate/config-my-joint.yaml \
       --resume --max-epochs 2000 --gpu 2
 
-权重直接保存在 checkpoints/<dataset>/<split_method>/，--run-name my-joint 对应 best-my-joint.ckpt、last-my-joint.ckpt、config-my-joint.yaml、best-my-joint.yaml。无名称时使用 best.ckpt 等基础名称，已占用则自动使用 -v1、-v2；显式同名运行禁止覆盖。--output-dir 和 --checkpoint-dir 可覆盖各自目录。评估结果、推荐结果和数据摘要使用固定名称，新结果直接覆盖同一输出目录中的同名文件；检查点和训练配置仍保留版本管理。
+新运行的权重保存在 checkpoints/<dataset>/<split_id>/，例如 Random1、Substrate1；输出同样按 split_id 分开。
+--run-name my-joint 对应 best-my-joint.ckpt、last-my-joint.ckpt、config-my-joint.yaml、best-my-joint.yaml。无名称时使用 best.ckpt 等基础名称，已占用则自动使用 -v1、-v2；显式同名运行禁止覆盖。
+--output-dir 和 --checkpoint-dir 可覆盖各自目录。训练其他划分时修改 data.data_dir 或传入 --data-dir。
+评估结果、推荐结果和数据摘要使用固定名称，新结果直接覆盖同一输出目录中的同名文件；检查点和训练配置仍保留版本管理。历史保存配置中的运行目录仍可用于恢复。
 
 每次验证保存 last 权重，分数提高时保存 EMA best 权重。last 记录 epoch、累计 step、优化器、EMA、随机状态、早停计数和启用时的 W&B run ID，恢复后继续计数。数据摘要和 preprocessing 元数据保存在输出目录，默认不写 history.json 或 CSV 训练日志。旧目录式运行仍可使用保存的配置和 --resume 恢复，也支持 --resume /path/to/last.ckpt 显式路径。历史 step 配置仍可评价，继续训练需改用 epoch 字段；旧直接扩散 checkpoint 没有 epoch 记录时保留累计 step，从 epoch 0 开始新阶段计数。旧残差权重不能用于当前模型。
 
@@ -82,21 +100,26 @@ random 的一个 epoch 会打乱并遍历所有训练行，按 max_target_points
 
 ## 数据划分与少量 Context
 
-所有已注册数据集都在训练、评估或数据检查首次加载时自动导出所需的 train/val/test CSV，并按需生成特征。
+独立准备脚本导出 train/val/test CSV，并生成三种特征。训练和评估只读这些文件，不读取原始表格、不重新划分或提取特征；文件缺失或不兼容时提示先运行准备脚本。
 已有的划分 CSV 保留，只补齐缺失的阶段文件；三份 CSV 都存在时跳过 CSV 构造和写入。
-需要重新导出或改变同一种 split_method 的 seed、划分比例等设置时，请先删除对应的三份 CSV。
+同一数据集按划分方法增加一层编号目录；不同 seed、比例或任务定义使用不同目录，相同定义再次运行时复用原目录。
+编号按首次保存顺序分配，例如 Random1、Random2、Substrate1、Substrate2；目录内的 split.json 记录划分定义、实验行归属、任务信息及共享特征配置；CSV 的校验和保证其与特征行顺序一致。
 数据目录统一为以下布局；`val` 表示 validation：
 
 ```text
 data/<dataset>/
-  <split_method>_train.csv
-  <split_method>_val.csv
-  <split_method>_test.csv
-  drfp/drfp_embeddings_train.pt
-  drfp/drfp_embeddings_val.pt
-  drfp/drfp_embeddings_test.pt
-  rxnfp/rxnfp_embeddings_<stage>.pt
-  role_aware_morgan/role_aware_morgan_embeddings_<stage>.pt
+  Random1/
+    split.json
+    train.csv
+    val.csv
+    test.csv
+    drfp/train.pt
+    drfp/val.pt
+    drfp/test.pt
+    rxnfp/<stage>.pt
+    role_aware_morgan/<stage>.pt
+  Random2/...
+  Substrate1/...
 ```
 
 CSV 仅保存 `reactants`、`product`、数据中已有的条件列以及归一化到 [0,1] 的 `yield`。
@@ -104,14 +127,34 @@ CSV 仅保存 `reactants`、`product`、数据中已有的条件列以及归一�
 没有独立角色标注的其他反应助剂保存在可选的 `agents` 列。反应物和产物使用 SMILES。
 原始编号、来源、预计算特征、任务编号、聚类和划分标记不会写入这些 CSV；行对应关系保存在特征文件内部。
 
-每种特征目录保存当前使用划分的三份 embedding，文件内部校验特征设置、划分方法、随机种子和实验行对应关系。
-有效缓存直接复用，不重新编码或覆盖文件；缺失、损坏、不兼容或显式指定 `--rebuild-features` 时才更新。
-切换划分或 seed 时重新组织已有向量；修改特征设置或分子输入时重新生成不兼容的向量，避免同名文件误用旧数据。
-删除 `data/` 下的文件后，下次加载会从原始数据重新生成，不需要提前生成所有数据集或特征。
+每种特征目录保存该编号划分的三份 embedding，文件内部校验特征设置、划分方法、随机种子和实验行对应关系。
+准备时有效缓存直接复用，不重新编码或覆盖文件；仅补齐缺失、损坏或不兼容的特征。--rebuild-features 显式重建特征，仍保留已有 CSV。不同编号划分之间复用兼容向量。
+
+configs/data.yaml 的 random_split_num 控制 random 划分数量，例如 5 对应准备 seed、seed+1、…、seed+4 五份划分。任务划分忽略该参数，修改 seed 可创建 Substrate2 等目录。USPTO 使用源文件固定划分，数量必须为 1。
+准备保留全部任务，训练的 min_task_size 只过滤加载的任务，不改变保存的划分及特征。历史 random 划分中的 min_task_size 不影响行划分，因此准备脚本复用这类兼容目录。
+
+训练与推理使用同一个目录选择参数：
+
+```yaml
+data:
+  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_neves/Random2
+  representation: drfp
+  min_task_size: 1
+  use_context: false
+  context_percentages: [0]
+  min_context: 0
+  train_only_categorical_vocab: true
+  task_batch_size: 1
+  num_workers: 0
+```
+
+程序从 split.json 恢复数据集、划分方法、划分种子、任务字段和特征设置；顶层 seed 独立控制模型/推理随机性。evaluation.embedding_dir 已删除。推理还会核对检查点与所选划分是否匹配；推荐使用训练保存的 config.yaml。
+
+evaluation.repeats 保留：它控制同一模型、同一测试集上的 Context 重抽样和扩散采样重复，与准备阶段的 random_split_num 独立。随机无 Context 模板设 repeats: 1，task/joint 模板保留 5 次 Context 重复。
 
 ### USPTO grams / subgrams
 
-支持 `data.dataset: uspto_grams` 和 `data.dataset: uspto_subgrams`，也接受 `USPTO (grams)`、`USPTO (subgrams)` 名称。使用 `configs/ndp_yield_random.yaml`，只需把其中的 `data.dataset` 改成对应名称，其余特征与训练设置仍可自行调整，无需增加配置模板。
+支持 `data.dataset: uspto_grams` 和 `data.dataset: uspto_subgrams`，也接受 `USPTO (grams)`、`USPTO (subgrams)` 名称。在 configs/data.yaml 中选择对应名称并准备数据，然后将 random 模型配置的 data.data_dir 指向生成的编号目录。
 
 原始预划分文件保存在 `/home/hongyuyang_cluster/dataset/USPTO_yields/` 下，与可清理的项目 `data/` 目录分开：
 
@@ -126,7 +169,7 @@ CSV 仅保存 `reactants`、`product`、数据中已有的条件列以及归一�
 
 原始表中存在少量 RDKit 无法解析的 SMILES。默认 `data.invalid_smiles: drop`，跳过对应实验、发出提示，并在训练输出的 `data_summary.json` 中通过 `source_preprocessing` 记录分集合数量和全部被排除的原始编号；不修改原始 CSV，不重新编号其余实验，也不改动它们的集合归属。设置 `data.invalid_smiles: error` 可在发现坏样本时立即报错。上表为原始行数，实际训练行数以数据摘要为准。
 
-这些表没有单独标注催化剂、碱、溶剂、温度等条件字段；反应物混合物作为已观测的分子输入保留。目前支持直接扩散预测产率，不支持用这两个表直接训练条件联合生成或按催化剂等字段划分，需先补齐相应的条件标注。RXNFP、DRFP 和 Morgan 沿用公共特征流程；第一次训练会自动生成所需的三个划分 CSV 和特征缓存。
+这些表没有单独标注催化剂、碱、溶剂、温度等条件字段；反应物混合物作为已观测的分子输入保留。目前支持直接扩散预测产率，不支持用这两个表直接训练条件联合生成或按催化剂等字段划分，需先补齐相应的条件标注。RXNFP、DRFP 和 Morgan 沿用公共特征流程；训练前先用准备脚本生成所需的三个划分 CSV 和特征缓存。
 
 可运行 `python -m tests.validate_uspto` 检查全部原始行的标签、编号、划分和 SMILES，并从每个文件抽取少量真实样本验证特征生成、梯度更新、检查点加载和推理。输出位于 `outputs/validation/uspto`；该检查仅验证流程，不代表模型预测性能，完整训练仍通过 `train.py` 启动。
 
@@ -144,61 +187,42 @@ CSV 仅保存 `reactants`、`product`、数据中已有的条件列以及归一�
 其中 52 条高于 100% 的测量沿用公共流程截断到 1，并在 `source_preprocessing` 中记录。
 不读取原表的 labels、DRFP、QM、聚类或 train_test 列作为模型输入或划分依据。
 
-可从三个公共模板生成配置；以下设置保留全部 888 个底物对任务，包括不足 10 条的任务：
+在 configs/data.yaml 中设置 dataset: buchwald_hartwig_neves、split_method: substrate，再运行准备脚本。准备保留全部 888 个底物对任务；模型模板中设置：
 
-```bash
-python - <<'PY'
-from pathlib import Path
-import yaml
-from src.util.utils import save_config
-
-config = yaml.safe_load(Path("configs/ndp_yield_task.yaml").read_text())
-config["data"].update(dataset="buchwald_hartwig_neves", min_task_size=1)
-config["logging"]["wandb"]["name"] = "buchwald_hartwig_neves.substrate.yield"
-path = Path("outputs/buchwald_hartwig_neves/config-yield-task.yaml")
-save_config(config, path)
-PY
-python -m src.data.dataset --config outputs/buchwald_hartwig_neves/config-yield-task.yaml --cpu
-python train.py --config outputs/buchwald_hartwig_neves/config-yield-task.yaml --gpu 2 --run-name neves-yield
+```yaml
+data:
+  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_neves/Substrate1
+  representation: drfp
+  min_task_size: 1
 ```
 
-`data.representation` 可选 `drfp`、`rxnfp`、`role_aware_morgan`，训练自动生成相应特征缓存。
-`data.split_method` 可选 `substrate`、`reaction`、`catalyst`、`base`、`solvent`、`random` 或自定义 `task`；
-固定 seed 下生成可复用的 train/val/test，原始 CSV 行号在筛选后保持不变。
-划分导出位于 `data/buchwald_hartwig_neves/<split_method>_{train,val,test}.csv`，
-仅包含 JNJ 数据的 `reactants`、`product`、`catalyst`、`base`、`solvent` 和 `yield`。
-特征位于 `data/buchwald_hartwig_neves/<representation>/<representation>_embeddings_<stage>.pt`。
-默认比例 [0.7,0.15,0.15] 按完整任务划分，实验行比例随任务大小变化。
-在 seed=42、substrate、min_task_size=1 时，train/val/test 分别为 622/133/133 个任务，
-对应 7,958/1,475/1,895 条实验，三个集合互不重叠。
-显式保留模板中的 `min_task_size: 10` 会进一步过滤小任务；需要全部记录时设为 1。
-联合条件/产率训练使用 `configs/ndp_joint.yaml` 作模板，同样修改 dataset 和 min_task_size；
-保持 `features.inputs.include_conditions: false`。随机产率训练使用 random 模板。
-
+其余 Context/加载参数沿用 task 模板。min_task_size: 1 保留全部任务；设置为 10 时，只在模型加载阶段过滤较小任务。
+CSV 位于 data/buchwald_hartwig_neves/<split_id>/{train,val,test}.csv，仅包含 reactants、product、catalyst、base、solvent 和 yield。
+特征位于同一编号目录下的 <representation>/<stage>.pt。若准备比例为 [0.7,0.15,0.15]、seed=42，按底物划分的 train/val/test 为 622/133/133 个任务，分别含 7,958/1,475/1,895 条实验，三个集合互不重叠。
+联合条件/产率训练使用 joint 模板，选择相同任务目录；准备配置保持 features.inputs.include_conditions: false。
 适配和文件布局回归检查：`python -m unittest discover -s tests -p 'test_*.py'`。
 文件布局检查使用临时小样本覆盖全部数据集和三种特征，不生成全量数据。
 
 ### 常规任务划分
 
-data.split_method 支持 random、substrate、reaction、catalyst、ligand、base、solvent、additive、reagent、task。
+准备配置的 data.split_method 支持 random、substrate、reaction、catalyst、ligand、base、solvent、additive、reagent、task。
 所选分组列必须存在于数据中。分组方式不再改变模型要预测的条件列，也不改变逐行分子结构输入。
 
 - random：按实验行划分，始终关闭 Context。
 - 其他方式：按完整任务划分；正常 train/val/test 的任务互不重叠。默认启用 Context，也可以显式设置 use_context: false。
 - task：按 data.task_fields 指定的一列或多列组合分组，例如 task_fields: [catalyst, base]。
 
-按催化剂划分时，修改 configs/ndp_yield_task.yaml 或 configs/ndp_joint.yaml 中相应字段：
+按催化剂划分时，在 configs/data.yaml 中设置：
 
-    data:
-      dataset: buchwald_hartwig_rinehart
-      split_method: catalyst
-      split_ratios: [0.7, 0.0, 0.3]
-      use_context: true
-      context_percentages: [0, 5, 10, 20]
-      min_context: 1
+```yaml
+data:
+  dataset: buchwald_hartwig_rinehart
+  split_method: catalyst
+  random_split_num: 1
+  split_ratios: [0.7, 0, 0.3]
+```
 
-    training:
-      validation_context_percentages: [0, 5, 10, 20]
+准备后，将 task/joint 模型配置的 data.data_dir 指向 data/buchwald_hartwig_rinehart/Catalyst1。Context 比例等仍在模型 YAML 中配置。
 
 context_percentages 是一个任务内作为已观测监督的实验比例。训练 episode 先抽取 (x_C,y_C)，再预测与其互斥的 Target；验证和测试也只向模型提供所选 Context 的真实产率，不读取未知 Target 的产率。可以直接通过 model.sample_task(task, context_indices, target_indices, ...) 指定少量已有实验。
 同一催化剂任务可以包含多个不同底物/产物；这些实验各自保留完整的固定反应结构。
@@ -286,7 +310,7 @@ evaluate.py 按原项目的口径输出：先按任务、Context 比例和实验
 
 ## Perera/substrate 消融实验
 
-tests/ablate.py 对 features、model、diffusion 和 training 做单因素筛选。实验配置保存在 outputs/suzuki_miyaura_perera/substrate/ablation 下，configs 仍只保留三个公共模板。每种方案使用独立目录，目录中的结果、图片和日志使用固定名称。
+tests/ablate.py 对 features、model、diffusion 和 training 做单因素筛选。实验配置保存在 outputs/suzuki_miyaura_perera/substrate/ablation 下，configs 包含数据准备配置和三个公共模型模板。每种方案使用独立目录，目录中的结果、图片和日志使用固定名称。
 
     python tests/ablate.py --phase screen --gpu 2 --workers 2
     python tests/ablate.py --phase refine --gpu 2 --workers 2
