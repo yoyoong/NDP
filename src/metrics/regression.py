@@ -6,6 +6,21 @@ import numpy as np
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 
+def point_regression_metrics(truth: np.ndarray, prediction: np.ndarray) -> Dict[str, float]:
+    """Score aligned, finite point predictions in the caller's declared units."""
+    truth = np.asarray(truth, dtype=np.float64).reshape(-1)
+    prediction = np.asarray(prediction, dtype=np.float64).reshape(-1)
+    if truth.size < 2 or truth.shape != prediction.shape:
+        raise ValueError("R2 evaluation requires at least two aligned predictions")
+    if not np.isfinite(truth).all() or not np.isfinite(prediction).all():
+        raise ValueError("Regression labels and predictions must be finite")
+    return {
+        "r2": float(r2_score(truth, prediction)),
+        "mae": float(mean_absolute_error(truth, prediction)),
+        "rmse": float(np.sqrt(mean_squared_error(truth, prediction))),
+    }
+
+
 def regression_metrics(
     truth: np.ndarray,
     samples: np.ndarray,

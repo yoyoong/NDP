@@ -1,0 +1,310 @@
+{
+  "version": 1,
+  "repositories": {
+    "rxn_yields": {
+      "url": "https://github.com/rxn4chemistry/rxn_yields",
+      "revision": "d9e6b87ce1b881978490d68bfc00021e3b48127a"
+    },
+    "rxnfp": {
+      "url": "https://github.com/rxn4chemistry/rxnfp",
+      "revision": "6fd48f4927c2178555cc5d71dbfb225fb178f43c"
+    }
+  },
+  "files": {
+    "data/Buchwald-Hartwig/Dreher_and_Doyle_input_data.xlsx": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/data/Buchwald-Hartwig/Dreher_and_Doyle_input_data.xlsx",
+      "sha256": "d7f318abfbb42eaadca482b1e9aa54540eeed60e0089b6a0eb4e75366c31ee2e",
+      "bytes": 2134762
+    },
+    "source/rxn_yields_data.py": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/rxn_yields/data.py",
+      "sha256": "4823e60518a1f7a9dca601ebf21b7f0e5efaf73c2f583151824c0e624fd26efb",
+      "bytes": 2121
+    },
+    "source/launch_buchwald_hartwig_training.py": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/training_scripts/launch_buchwald_hartwig_training.py",
+      "sha256": "f6d11e9f74e006251b5a1a022cb0a9d34dec3314378aa563d06a458ed4ba95e9",
+      "bytes": 5073
+    },
+    "source/official_evaluation.ipynb": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/nbs/03_results_evaluation_of_buchwald_hartwig_yields_prediction.ipynb",
+      "sha256": "63c819e900abd9303c5806588596cc216afbc3db524daac7845e1e72491e0f6b",
+      "bytes": 1191019
+    },
+    "source/official_data.ipynb": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/nbs/01_data.ipynb",
+      "sha256": "ea10c71933d0e4d9d18e8ae0c841c126fcc9920d09cd25ad08bb2a3491722cdc",
+      "bytes": 13788
+    },
+    "source/rxn_yields_LICENSE": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/LICENSE",
+      "sha256": "4cd19ee3f984c4cf21234b36d941f80fe7cbac61b4a104a558813cd3948857ce",
+      "bytes": 1078
+    },
+    "source/rxnfp_tokenization.py": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxnfp/6fd48f4927c2178555cc5d71dbfb225fb178f43c/rxnfp/tokenization.py",
+      "sha256": "682df5c07744384a09eb0c25d16941df66b1ec943d6f29051deba122e140e66a",
+      "bytes": 4662
+    },
+    "source/rxnfp_LICENSE": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxnfp/6fd48f4927c2178555cc5d71dbfb225fb178f43c/LICENSE",
+      "sha256": "4cd19ee3f984c4cf21234b36d941f80fe7cbac61b4a104a558813cd3948857ce",
+      "bytes": 1078
+    },
+    "tokenizer/vocab.txt": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxnfp/6fd48f4927c2178555cc5d71dbfb225fb178f43c/rxnfp/models/transformers/bert_pretrained/vocab.txt",
+      "sha256": "399868a653e85549ce150af4a1f6cd2776240c6a3d951ced2120565f00f027fd",
+      "bytes": 3525
+    },
+    "checkpoints/buchwald_hartwig/FullCV_01_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_01_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin",
+      "sha256": "3e03bdaaff4b50c38bcdba966447562ebc6db71e747391afaeaa1f58320b4210",
+      "bytes": 26748635
+    },
+    "checkpoints/buchwald_hartwig/FullCV_01_split_2768/checkpoint-1730-epoch-10/config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_01_split_2768/checkpoint-1730-epoch-10/config.json",
+      "sha256": "63ca5bb5c99914e7361389684a582970fad5e798d0f97395d69223baa518e36f",
+      "bytes": 547
+    },
+    "checkpoints/buchwald_hartwig/FullCV_01_split_2768/checkpoint-1730-epoch-10/model_args.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_01_split_2768/checkpoint-1730-epoch-10/model_args.json",
+      "sha256": "d86d59c08f7ec7f2bdf022f9456b8e98efe6f6dc807f63e2eacefc3e9e6ad1b8",
+      "bytes": 1782
+    },
+    "checkpoints/buchwald_hartwig/FullCV_01_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_01_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json",
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112
+    },
+    "checkpoints/buchwald_hartwig/FullCV_01_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_01_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json",
+      "sha256": "b5b2e89ec50e3dd87bb0d0193ebfc353fa2788c54cca663b7f2d3e6c6ff647f6",
+      "bytes": 44
+    },
+    "checkpoints/buchwald_hartwig/FullCV_02_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_02_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin",
+      "sha256": "86ed5dd20b03a30dc90757ff2c935a50d6646a8f1d69d2905c0140c03a23daf9",
+      "bytes": 26749011
+    },
+    "checkpoints/buchwald_hartwig/FullCV_02_split_2768/checkpoint-1730-epoch-10/config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_02_split_2768/checkpoint-1730-epoch-10/config.json",
+      "sha256": "63ca5bb5c99914e7361389684a582970fad5e798d0f97395d69223baa518e36f",
+      "bytes": 547
+    },
+    "checkpoints/buchwald_hartwig/FullCV_02_split_2768/checkpoint-1730-epoch-10/model_args.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_02_split_2768/checkpoint-1730-epoch-10/model_args.json",
+      "sha256": "d86d59c08f7ec7f2bdf022f9456b8e98efe6f6dc807f63e2eacefc3e9e6ad1b8",
+      "bytes": 1782
+    },
+    "checkpoints/buchwald_hartwig/FullCV_02_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_02_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json",
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112
+    },
+    "checkpoints/buchwald_hartwig/FullCV_02_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_02_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json",
+      "sha256": "b5b2e89ec50e3dd87bb0d0193ebfc353fa2788c54cca663b7f2d3e6c6ff647f6",
+      "bytes": 44
+    },
+    "checkpoints/buchwald_hartwig/FullCV_03_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_03_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin",
+      "sha256": "41ccd18c725e65824fa4428c840d0aa2b36dcde10e5e0372e92c281ff8cd829a",
+      "bytes": 26748959
+    },
+    "checkpoints/buchwald_hartwig/FullCV_03_split_2768/checkpoint-1730-epoch-10/config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_03_split_2768/checkpoint-1730-epoch-10/config.json",
+      "sha256": "63ca5bb5c99914e7361389684a582970fad5e798d0f97395d69223baa518e36f",
+      "bytes": 547
+    },
+    "checkpoints/buchwald_hartwig/FullCV_03_split_2768/checkpoint-1730-epoch-10/model_args.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_03_split_2768/checkpoint-1730-epoch-10/model_args.json",
+      "sha256": "d86d59c08f7ec7f2bdf022f9456b8e98efe6f6dc807f63e2eacefc3e9e6ad1b8",
+      "bytes": 1782
+    },
+    "checkpoints/buchwald_hartwig/FullCV_03_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_03_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json",
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112
+    },
+    "checkpoints/buchwald_hartwig/FullCV_03_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_03_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json",
+      "sha256": "b5b2e89ec50e3dd87bb0d0193ebfc353fa2788c54cca663b7f2d3e6c6ff647f6",
+      "bytes": 44
+    },
+    "checkpoints/buchwald_hartwig/FullCV_04_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_04_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin",
+      "sha256": "0222e564116287ab3f2cb880700f6d26a21616b22e46e71fe42ea66a7604a293",
+      "bytes": 26748953
+    },
+    "checkpoints/buchwald_hartwig/FullCV_04_split_2768/checkpoint-1730-epoch-10/config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_04_split_2768/checkpoint-1730-epoch-10/config.json",
+      "sha256": "63ca5bb5c99914e7361389684a582970fad5e798d0f97395d69223baa518e36f",
+      "bytes": 547
+    },
+    "checkpoints/buchwald_hartwig/FullCV_04_split_2768/checkpoint-1730-epoch-10/model_args.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_04_split_2768/checkpoint-1730-epoch-10/model_args.json",
+      "sha256": "d86d59c08f7ec7f2bdf022f9456b8e98efe6f6dc807f63e2eacefc3e9e6ad1b8",
+      "bytes": 1782
+    },
+    "checkpoints/buchwald_hartwig/FullCV_04_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_04_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json",
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112
+    },
+    "checkpoints/buchwald_hartwig/FullCV_04_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_04_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json",
+      "sha256": "b5b2e89ec50e3dd87bb0d0193ebfc353fa2788c54cca663b7f2d3e6c6ff647f6",
+      "bytes": 44
+    },
+    "checkpoints/buchwald_hartwig/FullCV_05_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_05_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin",
+      "sha256": "36408e0a0bae5fa5ea1eef2ffa40dac30d0ce6056def514650d073f3e57f92d5",
+      "bytes": 26748919
+    },
+    "checkpoints/buchwald_hartwig/FullCV_05_split_2768/checkpoint-1730-epoch-10/config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_05_split_2768/checkpoint-1730-epoch-10/config.json",
+      "sha256": "63ca5bb5c99914e7361389684a582970fad5e798d0f97395d69223baa518e36f",
+      "bytes": 547
+    },
+    "checkpoints/buchwald_hartwig/FullCV_05_split_2768/checkpoint-1730-epoch-10/model_args.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_05_split_2768/checkpoint-1730-epoch-10/model_args.json",
+      "sha256": "d86d59c08f7ec7f2bdf022f9456b8e98efe6f6dc807f63e2eacefc3e9e6ad1b8",
+      "bytes": 1782
+    },
+    "checkpoints/buchwald_hartwig/FullCV_05_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_05_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json",
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112
+    },
+    "checkpoints/buchwald_hartwig/FullCV_05_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_05_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json",
+      "sha256": "b5b2e89ec50e3dd87bb0d0193ebfc353fa2788c54cca663b7f2d3e6c6ff647f6",
+      "bytes": 44
+    },
+    "checkpoints/buchwald_hartwig/FullCV_06_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_06_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin",
+      "sha256": "80959940d6c427fdf23ffc8cc7136ffd115f884813e58c8ea8d62fadd562e766",
+      "bytes": 26748955
+    },
+    "checkpoints/buchwald_hartwig/FullCV_06_split_2768/checkpoint-1730-epoch-10/config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_06_split_2768/checkpoint-1730-epoch-10/config.json",
+      "sha256": "63ca5bb5c99914e7361389684a582970fad5e798d0f97395d69223baa518e36f",
+      "bytes": 547
+    },
+    "checkpoints/buchwald_hartwig/FullCV_06_split_2768/checkpoint-1730-epoch-10/model_args.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_06_split_2768/checkpoint-1730-epoch-10/model_args.json",
+      "sha256": "d86d59c08f7ec7f2bdf022f9456b8e98efe6f6dc807f63e2eacefc3e9e6ad1b8",
+      "bytes": 1782
+    },
+    "checkpoints/buchwald_hartwig/FullCV_06_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_06_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json",
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112
+    },
+    "checkpoints/buchwald_hartwig/FullCV_06_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_06_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json",
+      "sha256": "b5b2e89ec50e3dd87bb0d0193ebfc353fa2788c54cca663b7f2d3e6c6ff647f6",
+      "bytes": 44
+    },
+    "checkpoints/buchwald_hartwig/FullCV_07_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_07_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin",
+      "sha256": "1e15b9cd3fea721882925bef20d81256acb1e68fc670d5a6e59cac824683cb93",
+      "bytes": 26748961
+    },
+    "checkpoints/buchwald_hartwig/FullCV_07_split_2768/checkpoint-1730-epoch-10/config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_07_split_2768/checkpoint-1730-epoch-10/config.json",
+      "sha256": "63ca5bb5c99914e7361389684a582970fad5e798d0f97395d69223baa518e36f",
+      "bytes": 547
+    },
+    "checkpoints/buchwald_hartwig/FullCV_07_split_2768/checkpoint-1730-epoch-10/model_args.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_07_split_2768/checkpoint-1730-epoch-10/model_args.json",
+      "sha256": "d86d59c08f7ec7f2bdf022f9456b8e98efe6f6dc807f63e2eacefc3e9e6ad1b8",
+      "bytes": 1782
+    },
+    "checkpoints/buchwald_hartwig/FullCV_07_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_07_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json",
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112
+    },
+    "checkpoints/buchwald_hartwig/FullCV_07_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_07_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json",
+      "sha256": "b5b2e89ec50e3dd87bb0d0193ebfc353fa2788c54cca663b7f2d3e6c6ff647f6",
+      "bytes": 44
+    },
+    "checkpoints/buchwald_hartwig/FullCV_08_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_08_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin",
+      "sha256": "bbb61e318f65d3cb89f3dfae7bc1ff428742b43808f217861165517b4b7ef7d2",
+      "bytes": 26748965
+    },
+    "checkpoints/buchwald_hartwig/FullCV_08_split_2768/checkpoint-1730-epoch-10/config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_08_split_2768/checkpoint-1730-epoch-10/config.json",
+      "sha256": "63ca5bb5c99914e7361389684a582970fad5e798d0f97395d69223baa518e36f",
+      "bytes": 547
+    },
+    "checkpoints/buchwald_hartwig/FullCV_08_split_2768/checkpoint-1730-epoch-10/model_args.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_08_split_2768/checkpoint-1730-epoch-10/model_args.json",
+      "sha256": "d86d59c08f7ec7f2bdf022f9456b8e98efe6f6dc807f63e2eacefc3e9e6ad1b8",
+      "bytes": 1782
+    },
+    "checkpoints/buchwald_hartwig/FullCV_08_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_08_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json",
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112
+    },
+    "checkpoints/buchwald_hartwig/FullCV_08_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_08_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json",
+      "sha256": "b5b2e89ec50e3dd87bb0d0193ebfc353fa2788c54cca663b7f2d3e6c6ff647f6",
+      "bytes": 44
+    },
+    "checkpoints/buchwald_hartwig/FullCV_09_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_09_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin",
+      "sha256": "14045b9ee8d40f4bac2bd8bae8ef98246504e5f83e70b401ed1bfd72b470c75f",
+      "bytes": 26748999
+    },
+    "checkpoints/buchwald_hartwig/FullCV_09_split_2768/checkpoint-1730-epoch-10/config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_09_split_2768/checkpoint-1730-epoch-10/config.json",
+      "sha256": "63ca5bb5c99914e7361389684a582970fad5e798d0f97395d69223baa518e36f",
+      "bytes": 547
+    },
+    "checkpoints/buchwald_hartwig/FullCV_09_split_2768/checkpoint-1730-epoch-10/model_args.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_09_split_2768/checkpoint-1730-epoch-10/model_args.json",
+      "sha256": "d86d59c08f7ec7f2bdf022f9456b8e98efe6f6dc807f63e2eacefc3e9e6ad1b8",
+      "bytes": 1782
+    },
+    "checkpoints/buchwald_hartwig/FullCV_09_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_09_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json",
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112
+    },
+    "checkpoints/buchwald_hartwig/FullCV_09_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_09_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json",
+      "sha256": "b5b2e89ec50e3dd87bb0d0193ebfc353fa2788c54cca663b7f2d3e6c6ff647f6",
+      "bytes": 44
+    },
+    "checkpoints/buchwald_hartwig/FullCV_10_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_10_split_2768/checkpoint-1730-epoch-10/pytorch_model.bin",
+      "sha256": "cf5db54b9a56bf4b2ddbe547c68c09ad73e862e3df3dc4b301e74380adf3339c",
+      "bytes": 26749001
+    },
+    "checkpoints/buchwald_hartwig/FullCV_10_split_2768/checkpoint-1730-epoch-10/config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_10_split_2768/checkpoint-1730-epoch-10/config.json",
+      "sha256": "63ca5bb5c99914e7361389684a582970fad5e798d0f97395d69223baa518e36f",
+      "bytes": 547
+    },
+    "checkpoints/buchwald_hartwig/FullCV_10_split_2768/checkpoint-1730-epoch-10/model_args.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_10_split_2768/checkpoint-1730-epoch-10/model_args.json",
+      "sha256": "d86d59c08f7ec7f2bdf022f9456b8e98efe6f6dc807f63e2eacefc3e9e6ad1b8",
+      "bytes": 1782
+    },
+    "checkpoints/buchwald_hartwig/FullCV_10_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_10_split_2768/checkpoint-1730-epoch-10/special_tokens_map.json",
+      "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3",
+      "bytes": 112
+    },
+    "checkpoints/buchwald_hartwig/FullCV_10_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/trained_models/buchwald_hartwig/FullCV_10_split_2768/checkpoint-1730-epoch-10/tokenizer_config.json",
+      "sha256": "b5b2e89ec50e3dd87bb0d0193ebfc353fa2788c54cca663b7f2d3e6c6ff647f6",
+      "bytes": 44
+    }
+  }
+}

@@ -29,6 +29,10 @@ data/**/.*.tmp
 # model
 *.pt
 *.ckpt
+/models/**/checkpoints/
+/models/**/data/
+/models/**/tokenizer/
+/models/**/*.download
 
 # IntelliJ IDEA
 .idea/

@@ -10,6 +10,10 @@ evaluate.py                      评估、导出指标和图片的入口
 evaluate_joint.py                联合扩散的离线条件发现评估入口
 src/
   recommend.py                   条件生成与推荐入口
+  benchmark/
+    util.py                      通用数据、资源下载、模型分发和结果汇总
+    yieldbert.py                 YieldBERT 资源准备及预测适配
+    yield_prediction.py          统一产率 benchmark 任务入口
   features/                      RXNFP、DRFP、Morgan 和特征缓存
   models/                        模型、注意力、扩散及 Context 微调
   data/
@@ -29,6 +33,17 @@ src/
 `src/workflow.py` 不全是训练代码：`configuration`、`prepare`、`build_model`、`load_run` 负责公共配置、数据和模型准备；`train_epoch`、检查点路径、日志、进度条和早停服务训练；`evaluate_task`、`evaluate`、`validation` 和设备搬移负责共享采样与评分。`evaluate.py`、`evaluate_joint.py` 和 `src/recommend.py` 也依赖其中的函数。可以把训练专用函数移入 `train.py`，但整份合并会让评估和推荐反向依赖训练入口及其 CUDA 启动行为，因此保留公共模块更合适。
 
 项目使用 Python 命名空间包，不创建 `__init__.py` 或 `__main__.py`；导入直接指向具体模块，例如 `src.data.dataset`、`src.models.model`。CUDA 启动设置先于 PyTorch 导入执行，后续目录约定记录在 `AGENTS.md`。
+
+其他模型的必要代码、权重及数据保存在根目录 `models/<model>/`。YieldBERT 官方 BH 十组随机划分的准备与评估命令如下（使用 `test` conda 环境；`--gpu` 可换为 `--cpu`）：
+
+```bash
+python -m src.benchmark.yieldbert prepare
+python -m src.benchmark.yield_prediction --manifest models/yieldbert/benchmark.json --gpu 6
+```
+
+Benchmark 按 `util.py`、`<model>.py`、`<task_name>.py` 组织：一个模型的资源准备和预测适配集中在一个文件，任务入口通过统一的 `create_predictor(...)` 接口调用模型。新增模型只需实现对应模块并在 `util.MODEL_MODULES` 注册。
+
+统一入口也接受 `--model yieldbert --checkpoint <权重目录> --data-dir <CSV目录>`；CSV 为 `train.csv`、`test.csv`，`val.csv` 可选。通过 `--split` 选择阶段，`--yield-units fraction|percent` 声明输入标签单位。所有结果使用百分比产率，MAE/RMSE 单位为百分点。输出目录默认为 `outputs/benchmark/yield_prediction/yieldbert/`，包含逐划分指标、十组指标均值与标准差、逐条预测及来源元数据。官方检查点严格配对官方 CSV，不使用本项目 `Random1` 等独立划分。详见 [YieldBERT 说明](models/yieldbert/README.md)。
 
 推荐入口支持 `python src/recommend.py` 和 `python -m src.recommend` 两种方式。数据准备入口为 `python -m src.data.prepare_data --config configs/data.yaml`，也支持直接运行 `python src/data/prepare_data.py`；`python -m src.data.dataset` 转发到同一准备流程。数据文件使用下文的统一目录规则。下文提及的旧诊断工具和 `docs/` 补充文档未包含在当前目录中。
 

@@ -4,9 +4,9 @@ seed: 42
 data:
   dataset: [suzuki_miyaura_perera, buchwald_hartwig_ahneman, buchwald_hartwig_neves, buchwald_hartwig_rinehart, deoxyfluorination_nielsen]
   # A list such as [random, substrate] prepares both methods.
-  split_method: random
-  random_split_num: 10  # Number of random splits, using seed, seed+1, ... .
-  split_ratios: [0.7, 0, 0.3]
+  split_method: substrate
+  random_split_num: 1  # Number of random splits, using seed, seed+1, ... .
+  split_ratios: [0.7, 0.15, 0.15]
 
 # Shared feature settings saved with each prepared split.
 features:

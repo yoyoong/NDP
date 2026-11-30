@@ -28,11 +28,13 @@ model:
   auxiliary_fraction: 0.5
   context_y_scale: 1.0
   context_layers: 0
+
 diffusion:
   mode: yield
   prediction_type: x0
   steps: 100
   schedule: cosine
+
 training:
   cuda_visible_devices: '2'
   max_epochs: 500
@@ -61,6 +63,7 @@ training:
   validation_aggregation: predictions
   seed: 42
   task_shift_std: 0.0
+
 evaluation:
   finetune: true
   finetune_steps: 100
