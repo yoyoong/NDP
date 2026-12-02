@@ -303,7 +303,8 @@ def generate_features(method, reactions, settings):
     raise ValueError(f"Unknown representation: {method}")
 
 
-def prepare_features(config, *, frame=None, assignment=None, overwrite=False):
+def prepare_features(config, *, frame=None, assignment=None, overwrite=False,
+                     reaction_inputs=None, shared_cache=None):
     """Prepare three stage caches, reusing fingerprints across changed splits.
 
     File names are stable. Feature settings, row keys and split membership are
@@ -318,7 +319,10 @@ def prepare_features(config, *, frame=None, assignment=None, overwrite=False):
         frame, _, _ = load_reaction_frame(config)
     if assignment is None:
         assignment = create_data_split(frame, config)
-    reactions = [record.smiles for record in build_reaction_inputs(frame, config)]
+    reactions = (reaction_inputs if reaction_inputs is not None else
+                 [record.smiles for record in build_reaction_inputs(frame, config)])
+    if len(reactions) != len(frame):
+        raise ValueError("Reaction inputs must align with the prepared frame")
     ids = [hashlib.sha256(value.encode()).hexdigest() for value in reactions]
     unique = dict(zip(ids, reactions))
     row_keys = frame["__feature_row_key"].tolist()
@@ -328,9 +332,12 @@ def prepare_features(config, *, frame=None, assignment=None, overwrite=False):
     directory = paths["train"].parent
     directory.mkdir(parents=True, exist_ok=True)
     metadata = _split_metadata(config, assignment)
+    shared = shared_cache.setdefault(feature_signature(config), {}) if shared_cache is not None else {}
     with (directory / ".prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         banks, embeddings, damaged = {}, {}, set()
+        if not overwrite:
+            embeddings.update({key: shared[key] for key in unique if key in shared})
         for name, path in paths.items():
             if path.is_file() and not overwrite:
                 try:
@@ -352,9 +359,9 @@ def prepare_features(config, *, frame=None, assignment=None, overwrite=False):
         # Different partitions can share molecular vectors. Reuse compatible
         # siblings so Random2 does not encode the whole dataset a second time.
         if not overwrite and set(unique) - set(embeddings):
-            dataset_dir = directory.parent.parent
-            for sibling in sorted(dataset_dir.iterdir()):
-                if sibling == directory.parent or not (sibling / "split.json").is_file():
+            from src.data.splits import dataset_split_directories
+            for sibling in dataset_split_directories(config):
+                if sibling == directory.parent:
                     continue
                 for name in paths:
                     path = sibling / method / f"{name}.pt"
@@ -378,6 +385,8 @@ def prepare_features(config, *, frame=None, assignment=None, overwrite=False):
             if values.shape != (len(missing), dimension) or not torch.isfinite(values).all():
                 raise ValueError(f"Expected finite {method} features {(len(missing), dimension)}, got {tuple(values.shape)}")
             embeddings.update({key: values[i].detach().cpu().float().clone() for i, key in enumerate(missing)})
+        if shared_cache is not None:
+            shared.update(embeddings)
         for name, indices in assignment.row_indices.items():
             keys = [row_keys[index] for index in indices]
             feature_ids = [ids[index] for index in indices]

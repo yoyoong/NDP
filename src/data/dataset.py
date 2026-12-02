@@ -342,6 +342,10 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     from src.data.splits import split_directory
     previous_split_id = data.get("split_id", split_method)
     artifact_dir = split_directory(resolved)
+    dataset_dir = Path(paths["data_root"]) / dataset
+    relative_split = artifact_dir.relative_to(dataset_dir)
+    previous_group = data.get("split_group")
+    data["split_group"] = artifact_dir.parent.name if artifact_dir.parent != dataset_dir else None
     data["split_id"] = artifact_dir.name
     paths["split_dir"] = str(artifact_dir)
     for key, root in (("experiment_dir", "output_root"), ("output_dir", "output_root"),
@@ -349,8 +353,11 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         base = Path(paths.get(root, PROJECT_DIR / ("checkpoints" if root == "checkpoint_root" else "outputs"))) / dataset
         if "run_version" in paths and key in paths:
             continue
-        if key not in paths or Path(paths[key]) in {base / split_method, base / previous_split_id}:
-            paths[key] = str(base / artifact_dir.name)
+        previous_paths = {base / split_method, base / previous_split_id}
+        if previous_group:
+            previous_paths.add(base / previous_group / previous_split_id)
+        if key not in paths or Path(paths[key]) in previous_paths:
+            paths[key] = str(base / relative_split)
     paths.pop("embedding_cache", None)
     paths.pop("split_file", None)
     paths.pop("feature_bank", None)
@@ -1560,6 +1567,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             "dataset": self.config["data"]["dataset"],
             "split_method": self.config["data"]["split_method"],
             "split_id": self.config["data"]["split_id"],
+            "split_group": self.config["data"].get("split_group"),
             "split_seed": int(self.config["data"].get("split_seed", self.config["seed"])),
             "split_dir": self.config["paths"]["split_dir"],
             "training_unit": "global_task" if global_task else "task",

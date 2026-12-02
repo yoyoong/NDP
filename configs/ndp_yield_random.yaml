@@ -9,7 +9,7 @@ logging:
     mode: online
 
 data:
-  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/Random1
+  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/Random_split_70_30/Random1
   representation: role_aware_morgan
   min_task_size: 10
   use_context: false

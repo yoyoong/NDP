@@ -6,7 +6,7 @@ logging:
     name: suzuki_miyaura_perera.substrate.yield
     mode: online
 data:
-  data_dir: /home/hongyuyang_cluster/project/NDP/data/suzuki_miyaura_perera/Substrate1
+  data_dir: /home/hongyuyang_cluster/project/NDP/data/suzuki_miyaura_perera/Substrate_split_70_15_15/Substrate1
   representation: drfp
   min_task_size: 10
   use_context: true

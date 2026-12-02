@@ -25,7 +25,7 @@ class PrepareDataTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.config = load_config(PROJECT_DIR / "configs" / "data.yaml")
-        self.config["data"]["random_split_num"] = 2
+        self.config["data"].update(random_split_num=2, split_method="random", split_ratios=[.7, 0, .3])
         self.config["paths"] = {"data_root": str(self.root)}
         self.table = fixtures.DataArtifactTests.table
 
@@ -111,6 +111,42 @@ class PrepareDataTests(unittest.TestCase):
         config["data"]["data_dir"] = str(directory / "drfp")
         with self.assertRaisesRegex(FileNotFoundError, "must stop at"):
             resolve_dataset_config(config)
+
+    def test_ratio_groups_number_independently_and_share_vectors(self):
+        self.config["data"].update(dataset="buchwald_hartwig_neves",
+            split_ratios=[[.7, 0, .3], [.5, 0, .5], [.05, 0, .95]])
+        summaries, calls = self.prepare_sources()
+        self.assertEqual(len(summaries), 6)
+        self.assertEqual(calls, 3)
+        groups = ["Random_split_70_30", "Random_split_50_50", "Random_split_5_95"]
+        self.assertEqual([item["split_group"] for item in summaries], [g for g in groups for _ in range(2)])
+        self.assertEqual([item["split_id"] for item in summaries], ["Random1", "Random2"] * 3)
+        self.assertEqual([item["seed"] for item in summaries], [42, 43] * 3)
+        checkpoints = set()
+        for item in summaries:
+            directory = Path(item["data_dir"])
+            self.assertEqual(directory.parent.name, item["split_group"])
+            config = resolve_dataset_config(self.consumer(directory))
+            self.assertEqual(config["paths"]["data_root"], str(self.root))
+            self.assertEqual(Path(config["paths"]["checkpoint_dir"]).parts[-2:],
+                             (item["split_group"], item["split_id"]))
+            checkpoints.add(config["paths"]["checkpoint_dir"])
+            data = prepare(config)
+            rows = data.split_assignment.row_indices
+            self.assertLessEqual(set(rows["val"]), set(rows["train"]))
+            self.assertFalse(set(rows["train"]) & set(rows["test"]))
+        self.assertEqual(len(checkpoints), 6)
+        files = [path for path in self.root.rglob("*") if path.suffix in {".pt", ".csv", ".json"}]
+        before = {path: path.stat().st_mtime_ns for path in files}
+        self.assertEqual(self.prepare_sources()[1], 0)
+        self.assertEqual(before, {path: path.stat().st_mtime_ns for path in files})
+
+    def test_invalid_ratio_groups_are_rejected(self):
+        for ratios in [[.7, 0, .4], [0, 0, 1], [.7, -.1, .4], [True, 0, 0], [.7, .3]]:
+            with self.subTest(ratios=ratios):
+                self.config["data"]["split_ratios"] = ratios
+                with self.assertRaisesRegex(ValueError, "split_ratios"):
+                    self.prepare_sources()
 
 
 if __name__ == "__main__":

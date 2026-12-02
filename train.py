@@ -19,7 +19,7 @@ from src.workflow import (
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config",default="configs/ndp_yield_random.yaml")
-    p.add_argument("--data-dir",help="Prepared split directory, e.g. data/buchwald_hartwig_ahneman/Random2")
+    p.add_argument("--data-dir",help="Prepared split directory, e.g. data/buchwald_hartwig_ahneman/Random_split_70_30/Random2")
     p.add_argument("--representation",choices=["rxnfp","drfp","role_aware_morgan"],
         help="Override data.representation from the config")
     p.add_argument("--mode",choices=["yield","joint"])
@@ -151,7 +151,8 @@ def train_split(c,args):
     if stopped:print(f"Early stopping: val/r2 did not improve for {stopper.wait} validation checks.",flush=True)
     print(f"Best checkpoint: {paths.weight('best.ckpt')}; val/r2={stopper.best:.6f}",flush=True)
     print(f"Last checkpoint: {paths.last}",flush=True)
-    print(f"Evaluate: python evaluate.py --config {quote(str(paths.weight('config.yaml')))}",flush=True)
+    command="general_yield_prediction" if c["data"]["split_method"]=="random" else "fewshot_yield_prediction"
+    print(f"Evaluate: python -m src.{command} --config {quote(str(paths.weight('config.yaml')))}",flush=True)
     return {"split_id":c["data"]["split_id"],"seed":int(c["seed"]),
             "data_dir":c["data"]["data_dir"],
             "config":str(paths.weight("config.yaml")),"checkpoint":str(paths.weight("best.ckpt"))}

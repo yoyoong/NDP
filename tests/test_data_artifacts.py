@@ -88,8 +88,8 @@ class DataArtifactTests(unittest.TestCase):
                         self.assertEqual(encoder.call_count, 1)
                         stage_times, csv_times = {}, {}
                         for name in ["train", "val", "test"]:
-                            csv_path = self.root / dataset / "Random1" / f"{name}.csv"
-                            feature_path = self.root / dataset / "Random1" / representation / f"{name}.pt"
+                            csv_path = Path(data.config["paths"]["split_csvs"][name])
+                            feature_path = Path(data.config["paths"]["embedding_caches"][name])
                             rows = pd.read_csv(csv_path)
                             self.assertTrue(set(rows).issubset(allowed))
                             self.assertTrue({"reactants", "product", "yield"}.issubset(rows))

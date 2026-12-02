@@ -1,8 +1,8 @@
-"""Offline HTE condition discovery using a joint diffusion checkpoint.
+"""Evaluate reaction condition recommendation on an offline HTE candidate grid.
 
 Generation and projection receive only observed Context yields. Hidden yields
 are opened by score_episode(), after every usable method has committed its
-ranking. See docs/EVALUATE_JOINT.md for estimands and reproducible commands.
+ranking. Reports compare recommended measured conditions at equal experiment budgets.
 """
 from __future__ import annotations
 
@@ -14,8 +14,12 @@ import json
 import math
 from pathlib import Path
 import platform
+import sys
 import textwrap
 import warnings
+
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.util.bootstrap import configure_cuda_from_cli
 
@@ -586,7 +590,6 @@ def write_reports(summary, output, settings, metadata=None):
                      "task_output_directories": {task_id: "." for task_id in names},
                      "figure_task_order": [task_id for task_id, _ in task_columns(summary)]}
     write_json(configuration, output / "evaluation_config.json")
-    write_json({"configuration": configuration, "summary": summary.to_dict("records")}, output / "metrics.json")
     return configuration
 
 
@@ -615,7 +618,7 @@ def refresh_reports(output, overrides=None):
     settings.validate()
     summary = pd.read_csv(output / "metrics_summary.csv", float_precision="round_trip")
     if "task_id" not in summary:
-        raise ValueError("Cached summary lacks separate task statistics; rerun evaluate_joint.py before using --replot")
+        raise ValueError("Cached summary lacks separate task statistics; rerun src.reaction_condition_recommendation before using --replot")
     pool = pd.read_csv(output / "candidate_pool.csv", keep_default_na=False)
     overrides = overrides or {}
     unknown = set(overrides) - set(summary.task_id)
@@ -695,7 +698,7 @@ def run_evaluation(model, tasks, raw_rows, output, settings):
     settings.validate()
     validate_preprocessing(model)
     if model.mode != "joint":
-        raise ValueError("evaluate_joint.py requires diffusion.mode=joint")
+        raise ValueError("Reaction condition recommendation requires diffusion.mode=joint")
     if settings.sampling_steps > model.diffusion.steps:
         raise ValueError(f"sampling_steps exceeds checkpoint diffusion steps ({model.diffusion.steps})")
     if not tasks:
@@ -968,7 +971,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--config", help="Saved config from the checkpoint's training run; required unless --replot")
     parser.add_argument("--checkpoint")
-    parser.add_argument("--output-dir", default="outputs/joint_evaluation")
+    parser.add_argument("--output-dir", default="outputs/reaction_condition_recommendation")
     parser.add_argument("--replot", action="store_true", help="Rebuild shared task-column figures from cached results in output-dir without resampling")
     parser.add_argument("--task-names", help="Optional JSON mapping task IDs to readable chemical task names")
     parser.add_argument("--context-percentages", type=float, nargs="+", default=[0, 2.5, 5, 10])
@@ -1033,6 +1036,7 @@ def main():
     output = local_path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     metadata = {
+        "task": "reaction_condition_recommendation",
         "status": "running", "settings": asdict(settings), "checkpoint": str(checkpoint.resolve()),
         "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
         "config_path": str(Path(args.config).resolve()), "resolved_config": config,
@@ -1094,7 +1098,6 @@ def main():
         raise
     metadata.update(status="complete", warnings=notices)
     write_json(metadata, output / "evaluation_config.json")
-    write_json({"configuration": metadata, "summary": summary.to_dict("records")}, output / "metrics.json")
     (output / "limitations.txt").write_text("\n".join(metadata["limitations"] + notices) + "\n")
     for notice in metadata["limitations"]:
         warnings.warn(notice, stacklevel=1)

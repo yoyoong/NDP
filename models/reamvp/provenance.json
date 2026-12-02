@@ -1,0 +1,149 @@
+{
+  "version": 1,
+  "repositories": {
+    "reamvp": {
+      "url": "https://github.com/Meteor-han/ReaMVP",
+      "revision": "35db27af76f313f8a3aabf05d84cb528689262e3"
+    },
+    "rxn_yields": {
+      "url": "https://github.com/rxn4chemistry/rxn_yields",
+      "revision": "d9e6b87ce1b881978490d68bfc00021e3b48127a"
+    }
+  },
+  "files": {
+    "source/upstream_README.md": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/README.md",
+      "sha256": "7f459276777c6cfadee6be14d51cb37b4c2b5de36784aa9d980c5cc7500d98df",
+      "bytes": 5483
+    },
+    "source/ReaMVP_LICENSE": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/LICENSE",
+      "sha256": "20f940fa0a5a6c019152413f9f8b1aa5561277a9011e3c2d606713729bf0e574",
+      "bytes": 1067
+    },
+    "source/rnn.py": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/models/rnn.py",
+      "sha256": "13989f30893bb7b77232e5a3e57a483b36051c9bfa46a9b57d99fc80e60e1545",
+      "bytes": 5741
+    },
+    "source/schnet.py": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/models/schnet.py",
+      "sha256": "6515671408ba1193c92f82b7810a4205c2aab9487a8d2c983896ce266824d9d1",
+      "bytes": 6785
+    },
+    "source/reaction.py": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/models/reaction.py",
+      "sha256": "a88cc69b6c283f02ab0ec8d66ff2aa05c86d7629798719f905400f5cbed7f496",
+      "bytes": 27902
+    },
+    "source/downstream_training.py": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/downstream/training.py",
+      "sha256": "98bc4366345da181e743f87e6ba95e7e26d4458eee40d5c645934195c8cf6b38",
+      "bytes": 13503
+    },
+    "source/downstream_prepare_data.py": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/downstream/prepare_data.py",
+      "sha256": "f74de9df3c17490dd492413d8e6196aa6893bb30ea01b41ccc195f559ba5f9ff",
+      "bytes": 6162
+    },
+    "source/utils_ds.py": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/downstream/utils_ds.py",
+      "sha256": "1f94e0248a07611aa3f77cf3cdd8c487c97bff5a8ab99e8ff9aa5dcaaf2c59ea",
+      "bytes": 3370
+    },
+    "source/upstream_utils.py": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/utils.py",
+      "sha256": "0fcb2fecd07e39f97d52eb871018d273df08d6eab0fb7fd9dc7bd41b106f57f0",
+      "bytes": 17274
+    },
+    "source/merge_data.py": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/data_utils/merge_data.py",
+      "sha256": "f3570ee67c012a5a42da48d5d28585993c055a192bef41eae599a5b52af45067",
+      "bytes": 21715
+    },
+    "source/pretraining_stage1.py": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/pretraining_stage1.py",
+      "sha256": "8bb613aaaace982b673ac773c17016752802519896a42d14fca3e267e6108fc7",
+      "bytes": 5052
+    },
+    "source/pretraining_stage2.py": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/pretraining_stage2.py",
+      "sha256": "ebcd6f5580e02746a9763e58c167181ed9779cf360dc20b2e9a78625469014ca",
+      "bytes": 7629
+    },
+    "pretrained/upstream_stage2_rnn_geo.pt": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/checkpoint/rnn_geo/stage2_256_0.001_cos_mse_1.0_1.0_1_best.pt",
+      "sha256": "3d3ccb585cea071ab481cfb13e9c70e77c73410923a63c4665e402d0fc7220e0",
+      "bytes": 26053057
+    },
+    "data/Buchwald-Hartwig/official_BH_graphs.pt": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/data/BH/BH_index_dgl_dict.pt",
+      "sha256": "3b261d392de1a92b17faa1cfd43617a868a8a9fc48100e7ed3d9b5073a37a8f5",
+      "bytes": 4110675
+    },
+    "source/merge_vocab_frequency.pt": {
+      "url": "https://raw.githubusercontent.com/Meteor-han/ReaMVP/35db27af76f313f8a3aabf05d84cb528689262e3/data/pretraining_data/merge_vocab_frequency.pt",
+      "sha256": "4f7cf2ba036ac98f95d0c1aa3ce16bb5cff32804b091b6bb7fa992750ab19a06",
+      "bytes": 996
+    },
+    "data/Buchwald-Hartwig/Dreher_and_Doyle_input_data.xlsx": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/data/Buchwald-Hartwig/Dreher_and_Doyle_input_data.xlsx",
+      "sha256": "d7f318abfbb42eaadca482b1e9aa54540eeed60e0089b6a0eb4e75366c31ee2e",
+      "bytes": 2134762
+    },
+    "source/rxn_yields_data.py": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/rxn_yields/data.py",
+      "sha256": "4823e60518a1f7a9dca601ebf21b7f0e5efaf73c2f583151824c0e624fd26efb",
+      "bytes": 2121
+    },
+    "source/rxn_yields_LICENSE": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/LICENSE",
+      "sha256": "4cd19ee3f984c4cf21234b36d941f80fe7cbac61b4a104a558813cd3948857ce",
+      "bytes": 1078
+    }
+  },
+  "generated": {
+    "source/bh_smiles_reference.json": {
+      "sha256": "42c55f243e0b527b3ba522088fd2041364dc8692e66f280e89a3593544359ea0",
+      "bytes": 6574
+    },
+    "data/Buchwald-Hartwig/molecule_graphs.npz": {
+      "sha256": "c434b8b815eaeea38ecddbb08e71dd6830b0ae3262137f9b2971395daedb43d6",
+      "bytes": 16069
+    },
+    "pretrained/rnn_geo/pytorch_model.bin": {
+      "sha256": "88a20b086e9b72b6279333a7b3409c82b8dd99c40039b5a32994335ea2f9d208",
+      "bytes": 8678392
+    },
+    "pretrained/rnn_geo/vocab.json": {
+      "sha256": "da58a54ea7082d87bc189c9f53924bd07a319f0c1bb6714e5fed7f534350d056",
+      "bytes": 1705
+    },
+    "pretrained/rnn_geo/config.json": {
+      "sha256": "89b7c7ca94d42e0696edf3118d8e0b64dd2c4ba42df9e44d6b67c3e97f3ded0a",
+      "bytes": 850
+    },
+    "source/tokenization.py": {
+      "sha256": "d3aa1844c321a69bf9c2ea421ee9969e7e687192eb3a0f7126bb5772e84c0150",
+      "bytes": 2257
+    }
+  },
+  "alignment": {
+    "n_rows": 3955,
+    "n_molecules": 51,
+    "all_token_ids_match": true,
+    "all_labels_and_reactions_match": true,
+    "input_statistics": {
+      "n_truncated_inputs": 0,
+      "n_unknown_tokens": 3955
+    },
+    "max_sequence_length": 299
+  },
+  "adaptations": [
+    "Native PyTorch SchNet preserves upstream GraphConv degree normalization and parameter layout",
+    "Original BH molecular conformers/features/edges retained; no RDKit coordinate regeneration",
+    "Full rnn_geo branch and pretrained predictor retained; checkpoint tensors establish LSTM architecture",
+    "Unique molecule graph encoding retains reaction order and multiplicity",
+    "Same six grouped index JSONs as other models; final fixed epoch without test selection"
+  ]
+}

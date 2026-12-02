@@ -5,6 +5,7 @@ from copy import deepcopy
 import fcntl
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 
@@ -13,6 +14,43 @@ from src.util.artifacts import ROOT, local_path
 
 STAGES = ("train", "val", "test")
 SOURCE_PATHS = ("raw_data", "processed_data", "reagent_dictionary", "predefined_split_files")
+
+
+def split_ratio_name(config):
+    """Use train/test percentages for zero-val splits, otherwise all three."""
+    data = config["data"]
+    prefix = data["split_method"].capitalize() + "_split_"
+    if data.get("predefined_split"):
+        return prefix + "predefined"
+    ratios = data["split_ratios"]
+    if (not isinstance(ratios, (list, tuple)) or len(ratios) != 3
+            or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                   or not math.isfinite(value) or value < 0 for value in ratios)
+            or not math.isclose(sum(ratios), 1, abs_tol=1e-9)
+            or ratios[0] <= 0 or ratios[2] <= 0):
+        raise ValueError("data.split_ratios must be [train, val, test], sum to 1, and allocate train and test")
+    selected = [ratios[0], ratios[2]] if ratios[1] == 0 else ratios
+    return prefix + "_".join(format(value * 100, ".12g") for value in selected)
+
+
+def split_ratio_directory(config):
+    root = Path(config["paths"].get("data_root", ROOT / "data")) / config["data"]["dataset"]
+    return root / split_ratio_name(config)
+
+
+def dataset_split_directories(config):
+    """Yield both ratio-grouped and historical numbered split directories."""
+    root = Path(config["paths"].get("data_root", ROOT / "data")) / config["data"]["dataset"]
+    if root.is_dir():
+        for path in sorted(root.iterdir()):
+            if not path.is_dir():
+                continue
+            if (path / "split.json").is_file():
+                yield path
+            elif "_split_" in path.name:
+                for child in sorted(path.iterdir()):
+                    if child.is_dir() and (child / "split.json").is_file():
+                        yield child
 
 
 def split_definition(config):
@@ -53,7 +91,7 @@ def split_directory(config):
     """Find an existing matching split, otherwise suggest the next free number."""
     if config["data"].get("data_dir"):
         return Path(config["data"]["data_dir"])
-    root = Path(config["paths"].get("data_root", ROOT / "data")) / config["data"]["dataset"]
+    root = split_ratio_directory(config)
     prefix = config["data"]["split_method"].capitalize()
     identity = split_identity(config)
     selected = config["paths"].get("split_dir")
@@ -89,7 +127,7 @@ def save_split_manifest(config, frame_fingerprint, assignment):
     """Reserve a numbered directory under a lock before any CSV or tensor writes."""
     from src.features.extract_features import atomic_write
 
-    root = local_path(Path(config["paths"].get("data_root", ROOT / "data")) / config["data"]["dataset"])
+    root = local_path(split_ratio_directory(config))
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -146,6 +184,7 @@ def select_data_directory(config):
     for key in SOURCE_PATHS:
         paths.pop(key, None)
     paths.update(deepcopy(definition["source_paths"]))
-    result["paths"].update(data_root=str(directory.parent.parent), split_dir=str(directory))
+    dataset_dir = directory.parent.parent if "_split_" in directory.parent.name else directory.parent
+    result["paths"].update(data_root=str(dataset_dir.parent), split_dir=str(directory))
     result["data"]["data_dir"] = str(directory)
     return result

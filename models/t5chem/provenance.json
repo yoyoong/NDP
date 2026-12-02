@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "repositories": {
+    "t5chem_paper": {
+      "url": "https://github.com/HelloJocelynLu/t5chem",
+      "revision": "3975d1a79a38cb83ad56d1c13be53a1b4b8de682"
+    },
+    "t5chem_text_tokenizer": {
+      "url": "https://github.com/HelloJocelynLu/t5chem",
+      "revision": "06efc59edeace3005da435d1a118965c6b9c84e0"
+    },
+    "rxn_yields": {
+      "url": "https://github.com/rxn4chemistry/rxn_yields",
+      "revision": "d9e6b87ce1b881978490d68bfc00021e3b48127a"
+    }
+  },
+  "model_archive_record": "https://zenodo.org/records/14280768",
+  "files": {
+    "source/model.py": {
+      "url": "https://raw.githubusercontent.com/HelloJocelynLu/t5chem/3975d1a79a38cb83ad56d1c13be53a1b4b8de682/t5chem/model.py",
+      "sha256": "128232cbb6c8fe773c5e83def77898d9ae45e9785eb7641c8c42c276c226e91b",
+      "bytes": 8851
+    },
+    "source/data_utils.py": {
+      "url": "https://raw.githubusercontent.com/HelloJocelynLu/t5chem/3975d1a79a38cb83ad56d1c13be53a1b4b8de682/t5chem/data_utils.py",
+      "sha256": "db898a0fe0b1bfe10698f5cfe992a8c52ecba59f2c87d958e88fa4b7eb4a004e",
+      "bytes": 6269
+    },
+    "source/run_trainer.py": {
+      "url": "https://raw.githubusercontent.com/HelloJocelynLu/t5chem/3975d1a79a38cb83ad56d1c13be53a1b4b8de682/t5chem/run_trainer.py",
+      "sha256": "cc2e68cfddf5857363bb05f31dee62132bad601afbabc0e2d28b4a3ed158b876",
+      "bytes": 9208
+    },
+    "source/trainer.py": {
+      "url": "https://raw.githubusercontent.com/HelloJocelynLu/t5chem/3975d1a79a38cb83ad56d1c13be53a1b4b8de682/t5chem/trainer.py",
+      "sha256": "e3319b78f107b019de7886bd1cfc76c9a330d54516a4b2e9d64280663bc08398",
+      "bytes": 6324
+    },
+    "source/run_prediction.py": {
+      "url": "https://raw.githubusercontent.com/HelloJocelynLu/t5chem/3975d1a79a38cb83ad56d1c13be53a1b4b8de682/t5chem/run_prediction.py",
+      "sha256": "e7fe5e2a4b98d12807bee877b47367952958b615db7c591ccfa21d7aa6572780",
+      "bytes": 6832
+    },
+    "source/mol_tokenizers_legacy.py": {
+      "url": "https://raw.githubusercontent.com/HelloJocelynLu/t5chem/3975d1a79a38cb83ad56d1c13be53a1b4b8de682/t5chem/mol_tokenizers.py",
+      "sha256": "342c083508acc6406ee39d75632f1d87aea7ebd25c230f23756b1b88f9b7f2fc",
+      "bytes": 13272
+    },
+    "source/mol_tokenizers.py": {
+      "url": "https://raw.githubusercontent.com/HelloJocelynLu/t5chem/06efc59edeace3005da435d1a118965c6b9c84e0/t5chem/mol_tokenizers.py",
+      "sha256": "cd3ce0d72d3467f904aa0fd177ec80f5720098f2ba75a8e18748db07c6ee9288",
+      "bytes": 11735
+    },
+    "source/README.rst": {
+      "url": "https://raw.githubusercontent.com/HelloJocelynLu/t5chem/3975d1a79a38cb83ad56d1c13be53a1b4b8de682/README.rst",
+      "sha256": "5c69133779c0873bc61cbb9f44d0049bc8b74fb051cef1f580775000ca75f5ec",
+      "bytes": 4130
+    },
+    "source/LICENSE": {
+      "url": "https://raw.githubusercontent.com/HelloJocelynLu/t5chem/3975d1a79a38cb83ad56d1c13be53a1b4b8de682/LICENSE",
+      "sha256": "da81d0c4f18a1d07d419e7241ec1505ff185576244e86b6a20814003a1bf8175",
+      "bytes": 1076
+    },
+    "source/C_N_yield.sbatch": {
+      "url": "https://raw.githubusercontent.com/HelloJocelynLu/t5chem/3975d1a79a38cb83ad56d1c13be53a1b4b8de682/C_N_yield.sbatch",
+      "sha256": "43a4b0cdfe938b570337fac84464ce28ebbbc6de59538f3690714eabe1e7e6f0",
+      "bytes": 3414
+    },
+    "pretrained/simple_pretrain.tar.bz2": {
+      "url": "https://zenodo.org/records/14280768/files/simple_pretrain.tar.bz2?download=1",
+      "sha256": "90ad9eb4be78211a306ec355c7847da0444164e3bdc3f8c07d6bffe2d3ba1577",
+      "bytes": 55886078,
+      "published_md5": "0c792d4cb198e433291d9b8a22c3ab21"
+    },
+    "data/Buchwald-Hartwig/C_N_yield.tar.bz2": {
+      "url": "https://zenodo.org/records/14280768/files/C_N_yield.tar.bz2?download=1",
+      "sha256": "acc6804e40de2fd78cd1923d5afdb12f5d8f8f042f1917fb55c61e0d9d8f3c2b",
+      "bytes": 792151,
+      "published_md5": "41abdeb4e6438146f8dbeed77229b631"
+    },
+    "data/Buchwald-Hartwig/Dreher_and_Doyle_input_data.xlsx": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/data/Buchwald-Hartwig/Dreher_and_Doyle_input_data.xlsx",
+      "sha256": "d7f318abfbb42eaadca482b1e9aa54540eeed60e0089b6a0eb4e75366c31ee2e",
+      "bytes": 2134762
+    },
+    "source/rxn_yields_data.py": {
+      "url": "https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/d9e6b87ce1b881978490d68bfc00021e3b48127a/rxn_yields/data.py",
+      "sha256": "4823e60518a1f7a9dca601ebf21b7f0e5efaf73c2f583151824c0e624fd26efb",
+      "bytes": 2121
+    }
+  },
+  "extracted_or_generated": {
+    "pretrained/simple/config.json": {
+      "sha256": "4ea95e4a302b0eefa523923da3cf568c345961155ca6343bc991bedc86933227",
+      "bytes": 706
+    },
+    "pretrained/simple/pytorch_model.bin": {
+      "sha256": "b75bf4c45efa665f2159d0efd3dbb85cbb13f3ad54f9418f27a0fedb49a7920e",
+      "bytes": 58890000
+    },
+    "pretrained/simple/vocab.txt": {
+      "sha256": "f46b4f8c0686715225046fa1bb653b3abec0feca38000608004a10520e354002",
+      "bytes": 168
+    },
+    "data/Buchwald-Hartwig/official_reactions.txt": {
+      "sha256": "1084a0d1f4e98ecc1d81205cde6d5c6a3a58f9093d9bd1bc9c4d2d1714ceab99",
+      "bytes": 927658
+    },
+    "source/bh_smiles_reference.json": {
+      "sha256": "42c55f243e0b527b3ba522088fd2041364dc8692e66f280e89a3593544359ea0",
+      "bytes": 6574
+    },
+    "source/bh_input_reference.json": {
+      "sha256": "f6982d8b965422ce0c08bd9b0bec3e3fef76de694d255875d310ae1a33cf0602",
+      "bytes": 3336
+    }
+  },
+  "alignment": {
+    "n_rows": 3955,
+    "official_inputs_reproduced": true,
+    "labels_match_complete_source_order": true,
+    "max_input_tokens_including_prompt": 284
+  },
+  "adaptations": [
+    "Author's text-vocabulary tokenizer avoids legacy torchtext",
+    "Restore legacy unknown-token fallback when HF registers task tokens",
+    "Paper-era biased linear regression head and KL loss retained unchanged",
+    "No-label inference converts two log probabilities into percentage yield",
+    "Shared index splits; fixed final epoch; model seed defaults to shared seed 42"
+  ]
+}

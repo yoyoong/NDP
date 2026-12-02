@@ -92,7 +92,7 @@ def launch_training_on_all_splits(experiment: str, splits: List, base_model: str
         model_path =  pkg_resources.resource_filename("rxnfp", f"models/transformers/bert_{base_model}")
         pretrained_bert = SmilesClassificationModel("bert", model_path, num_labels=1, args=model_args, use_cuda=torch.cuda.is_available())
         pretrained_bert.train_model(train_df, output_dir=f"outputs_buchwald_hartwig_{experiment}_{base_model}_{name}_split_{str(split).replace('-','_')}", eval_df=test_df, r2=sklearn.metrics.r2_score)
-        if wandb_available: wandb.join() # multiple runs in same script
+        if wandb_available: wandb.join() # multiple runs in same scripts
 
 if __name__ == '__main__':
     app()

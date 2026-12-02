@@ -1,4 +1,4 @@
-"""YieldBERT asset preparation and prediction with official BERT checkpoints.
+"""YieldBERT preparation, independent split training and yield prediction.
 
 Prepare assets with ``python -m src.benchmark.yieldbert prepare``; task modules
 construct the predictor through ``create_predictor``.
@@ -16,13 +16,20 @@ import numpy as np
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.benchmark.util import download_file, read_json, sha256, write_json
+from src.benchmark.util import (
+    build_official_reactions, download_file, generate_random_splits, read_index_splits,
+    read_json, sha256, write_json,
+)
 from src.util.artifacts import ROOT, local_path
 
 
 YIELDS_REVISION = "d9e6b87ce1b881978490d68bfc00021e3b48127a"
 RXNFP_REVISION = "6fd48f4927c2178555cc5d71dbfb225fb178f43c"
 DATA_FILE = "data/Buchwald-Hartwig/Dreher_and_Doyle_input_data.xlsx"
+LEGACY_TRAINING_URL = (
+    "https://raw.githubusercontent.com/ThilinaRajapakse/simpletransformers/v0.34.4/"
+    "simpletransformers/classification/classification_model.py"
+)
 
 
 def create_predictor(checkpoint, train_data, *, device, batch_size=32):
@@ -63,7 +70,7 @@ class YieldBERTPredictor:
             self.std = float(train_data.labels.std(ddof=1))
             normalization_source = str(train_data.path)
         else:
-            raise ValueError("YieldBERT needs checkpoint benchmark.json or the original training train.csv "
+            raise ValueError("YieldBERT needs checkpoint benchmark.json or its original training rows "
                              "to recover label mean/std; never estimate them from test labels")
         if not np.isfinite([self.mean, self.std]).all() or self.std <= 0:
             raise ValueError("Invalid YieldBERT training-label mean/std")
@@ -87,7 +94,9 @@ class YieldBERTPredictor:
         self.metadata = {"implementation": "transformers.BertForSequenceClassification",
                          "tokenizer": "rxnfp.tokenization.SmilesTokenizer", "max_length": self.max_length,
                          "normalization_source": normalization_source, "label_mean": self.mean,
-                         "label_std": self.std, "label_std_ddof": 1, "n_truncated_inputs": 0}
+                         "label_std": self.std, "label_std_ddof": 1, "n_truncated_inputs": 0,
+                         "split_identity": metadata.get("split_identity"),
+                         "training": metadata.get("training")}
 
     def predict(self, reactions):
         result = []
@@ -107,6 +116,120 @@ class YieldBERTPredictor:
         return np.concatenate(result) * self.std + self.mean
 
 
+def train_predictor(checkpoint, train_data, *, device, batch_size, output_dir,
+                    epochs=10, train_batch_size=16, learning_rate=None, seed=42,
+                    split_identity=None):
+    """Fit a fresh regressor from MLM-pretrained BERT, using training labels only.
+
+    Reproduce the upstream SimpleTransformers 0.34.4 mode transition: its first
+    epoch runs in train mode, then epoch-end evaluation leaves the model in eval
+    mode for every subsequent optimization epoch. Gradients remain enabled.
+    This preserves its effective dropout schedule without evaluating test labels.
+    """
+    import random
+    import torch
+    from torch.utils.data import DataLoader, TensorDataset
+    from transformers import BertConfig, BertForSequenceClassification, get_linear_schedule_with_warmup
+    from rxnfp.tokenization import SmilesTokenizer
+
+    checkpoint, output_dir = Path(checkpoint), Path(output_dir)
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise FileExistsError(f"Training output exists: {output_dir}; use a new --checkpoint-dir or --mode evaluate")
+    if train_data is None or len(train_data.labels) < 2:
+        raise ValueError("YieldBERT training requires at least two training rows")
+    if epochs < 1 or train_batch_size < 1:
+        raise ValueError("epochs and train-batch-size must be positive")
+    learning_rate = 9.659e-5 if learning_rate is None else learning_rate
+    if learning_rate <= 0:
+        raise ValueError("learning-rate must be positive")
+    config = BertConfig.from_pretrained(str(checkpoint), local_files_only=True)
+    if config.architectures and any("SequenceClassification" in name for name in config.architectures):
+        raise ValueError("--mode train-eval requires MLM-pretrained BERT, not BH yield-finetuned weights")
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    mean, std = float(train_data.labels.mean()), float(train_data.labels.std(ddof=1))
+    if not np.isfinite([mean, std]).all() or std <= 0:
+        raise ValueError("Training-label sample std must be finite and positive")
+    config.num_labels = 1
+    config.problem_type = "regression"
+    config.hidden_dropout_prob = 0.7987
+    model, loading = BertForSequenceClassification.from_pretrained(
+        str(checkpoint), config=config, local_files_only=True, output_loading_info=True,
+    )
+    missing = [name for name in loading["missing_keys"]
+               if not name.startswith(("classifier.", "bert.pooler.")) and not name.endswith("position_ids")]
+    if missing or loading.get("mismatched_keys") or loading.get("error_msgs"):
+        raise ValueError(f"Incomplete pretrained BERT encoder: {loading}")
+    tokenizer = SmilesTokenizer(str(checkpoint / "vocab.txt"), do_lower_case=False)
+    if len(tokenizer) != config.vocab_size:
+        raise ValueError("Pretrained BERT and SMILES vocabulary sizes differ")
+    arguments = checkpoint / "model_args.json"
+    max_length = int(read_json(arguments).get("max_seq_length", 300)) if arguments.is_file() else 300
+    if max_length > config.max_position_embeddings:
+        raise ValueError("max_seq_length exceeds BERT's position embeddings")
+    for text in train_data.reactions:
+        if "".join(tokenizer.tokenize(text)) != text:
+            raise ValueError(f"SMILES tokenizer would silently discard characters: {text!r}")
+    encoded = tokenizer(train_data.reactions, padding="max_length", truncation=True,
+                        max_length=max_length, return_tensors="pt")
+    keys = tuple(encoded)
+    targets = torch.tensor((train_data.labels - mean) / std, dtype=torch.float32)
+    dataset = TensorDataset(*(encoded[key] for key in keys), targets)
+    loader = DataLoader(dataset, batch_size=train_batch_size, shuffle=True,
+                        generator=torch.Generator().manual_seed(seed))
+    model.to(device).train()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, eps=1e-8, weight_decay=0.0)
+    scheduler = get_linear_schedule_with_warmup(optimizer, num_warmup_steps=0,
+                                               num_training_steps=len(loader) * epochs)
+    history = []
+    modes = []
+    for epoch in range(epochs):
+        # Upstream v0.34.4 calls train() once before the epoch loop, and eval()
+        # during epoch-end evaluation without restoring train mode. Keeping
+        # 0.7987 dropout active in every epoch prevents this recipe learning.
+        # eval() changes dropout only here; autograd and optimization stay active.
+        model.train(epoch == 0)
+        modes.append("train" if model.training else "eval")
+        total_loss = 0.0
+        for batch in loader:
+            inputs = {key: value.to(device) for key, value in zip(keys, batch[:-1])}
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(**inputs, labels=batch[-1].to(device)).loss
+            if not torch.isfinite(loss):
+                raise ValueError("Nonfinite YieldBERT training loss")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+            total_loss += float(loss.detach()) * len(batch[-1])
+        history.append(total_loss / len(dataset))
+        print(f"[train] {output_dir.name} epoch={epoch + 1}/{epochs} "
+              f"mode={modes[-1]} loss={history[-1]:.6f}", flush=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(output_dir, safe_serialization=False)
+    tokenizer.save_pretrained(output_dir)
+    training = {"initial_checkpoint": str(checkpoint.resolve()),
+                "initial_checkpoint_sha256": sha256(checkpoint / "pytorch_model.bin"),
+                "epochs": epochs, "seed": seed, "train_batch_size": train_batch_size,
+                "learning_rate": learning_rate, "hidden_dropout_prob": config.hidden_dropout_prob,
+                "optimizer": "torch.optim.AdamW", "weight_decay": 0.0, "adam_epsilon": 1e-8,
+                "scheduler": "linear", "warmup_steps": 0, "max_grad_norm": 1.0,
+                "n_train": len(dataset), "selection": "final_fixed_epoch", "epoch_train_loss": history,
+                "recipe": "yieldbert_simpletransformers_0.34.4", "epoch_model_modes": modes,
+                "upstream_training_loop": LEGACY_TRAINING_URL}
+    write_json(output_dir / "benchmark.json", {
+        "version": 1, "model": "yieldbert", "yield_units": "percent", "max_length": max_length,
+        "split_identity": split_identity, "training": training,
+        "label_transform": {"type": "standardize", "mean": mean, "std": std, "std_ddof": 1},
+    })
+    # Release training tensors before loading the saved inference checkpoint.
+    del model, optimizer, scheduler, loader, dataset, encoded, batch, loss, inputs
+    return create_predictor(output_dir, None, device=device, batch_size=batch_size)
+
+
 def source_jobs(root):
     yields = f"https://raw.githubusercontent.com/rxn4chemistry/rxn_yields/{YIELDS_REVISION}/"
     rxnfp = f"https://raw.githubusercontent.com/rxn4chemistry/rxnfp/{RXNFP_REVISION}/"
@@ -122,48 +245,17 @@ def source_jobs(root):
     for upstream, name in [("rxnfp/tokenization.py", "rxnfp_tokenization.py"), ("LICENSE", "rxnfp_LICENSE")]:
         jobs.append((rxnfp + upstream, root / "source" / name))
     jobs.append((rxnfp + "rxnfp/models/transformers/bert_pretrained/vocab.txt", root / "tokenizer/vocab.txt"))
-    for index in range(1, 11):
-        split = f"FullCV_{index:02d}_split_2768"
-        prefix = f"trained_models/buchwald_hartwig/{split}/checkpoint-1730-epoch-10/"
-        for name in ("pytorch_model.bin", "config.json", "model_args.json", "special_tokens_map.json", "tokenizer_config.json"):
-            jobs.append((yields + prefix + name, root / "checkpoints/buchwald_hartwig" / split / "checkpoint-1730-epoch-10" / name))
+    for name in ("pytorch_model.bin", "config.json"):
+        jobs.append((rxnfp + "rxnfp/models/transformers/bert_pretrained/" + name,
+                     root / "pretrained/bert_pretrained" / name))
+    jobs.append((LEGACY_TRAINING_URL, root / "source/simpletransformers_classification_model_v0.34.4.py"))
+    jobs.append(("https://raw.githubusercontent.com/ThilinaRajapakse/simpletransformers/v0.34.4/LICENSE",
+                 root / "source/simpletransformers_LICENSE"))
     return jobs
 
 
-def official_reference(source):
-    """Capture the rounded published notebook results as a reproduction check."""
-    import re
-
-    notebook = read_json(source)
-    result = {}
-    for cell in notebook["cells"]:
-        for output in cell.get("outputs", []):
-            text = "".join(output.get("text", []))
-            for name, r2, rmse, mae in re.findall(
-                r"(FullCV_\d+) \| R2 ([\d.]+) \| RMSE ([\d.]+) \| MAE ([\d.]+)", text,
-            ):
-                result[name] = {"r2": float(r2), "mae": float(mae), "rmse": float(rmse)}
-    return result
-
-
-def build_official_reactions(frame, reference):
-    """Preserve the original RDKit strings using a small frozen molecule catalog.
-
-    The catalog was generated with the upstream builder and RDKit 2020.03.2,
-    and checked against all five published example reactions. It avoids requiring
-    an obsolete Python/RDKit environment just to serialize this finite HTE space.
-    """
-    canonical = reference["canonical_smiles"]
-    result = []
-    for row in frame.to_dict("records"):
-        left = [canonical[row["Aryl halide"]], reference["amine"], reference["catalyst"],
-                canonical[row["Ligand"]], canonical[row["Base"]], canonical[row["Additive"]]]
-        result.append(".".join(left) + ">>" + reference["product_by_aryl_halide"][row["Aryl halide"]])
-    return result
-
-
-def prepare_assets(root, *, workers=4):
-    """Download pinned BH weights and export their paired original train/test CSVs."""
+def prepare_assets(root, *, workers=4, repeats=5, seed=42):
+    """Prepare MLM weights and thirty index splits over one fixed workbook sheet."""
     import pandas as pd
 
     root = local_path(root)
@@ -181,7 +273,9 @@ def prepare_assets(root, *, workers=4):
         files = dict(executor.map(fetch, jobs))
     write_json(provenance_path, {"version": 1, "repositories": {
         "rxn_yields": {"url": "https://github.com/rxn4chemistry/rxn_yields", "revision": YIELDS_REVISION},
-        "rxnfp": {"url": "https://github.com/rxn4chemistry/rxnfp", "revision": RXNFP_REVISION}}, "files": files})
+        "rxnfp": {"url": "https://github.com/rxn4chemistry/rxnfp", "revision": RXNFP_REVISION},
+        "simpletransformers": {"url": "https://github.com/ThilinaRajapakse/simpletransformers",
+                               "revision": "v0.34.4"}}, "files": files})
 
     workbook = root / DATA_FILE
     reference_path = ROOT / "models/yieldbert/source/bh_smiles_reference.json"
@@ -191,67 +285,45 @@ def prepare_assets(root, *, workers=4):
         raise ValueError("Frozen chemistry reference does not match the upstream workbook/builder")
     if reference_path.resolve() != (root / "source/bh_smiles_reference.json").resolve():
         shutil.copyfile(reference_path, root / "source/bh_smiles_reference.json")
-    runs = []
-    for index in range(1, 11):
-        name = f"FullCV_{index:02d}"
-        frame = pd.read_excel(workbook, sheet_name=name)
-        if len(frame) != 3955:
-            raise ValueError(f"Expected 3955 official BH experiments in {name}, got {len(frame)}")
-        reactions = build_official_reactions(frame, reference)
-        if index == 1 and reactions[:5] != reference["official_example_reactions"]:
-            raise ValueError("Reaction strings differ from the original published examples")
-        table = pd.DataFrame({
-            "row_id": np.arange(len(frame)), "reaction_smiles": reactions,
-            "reactants": frame["Aryl halide"].astype(str) + ".Cc1ccc(N)cc1",
-            "product": [value.split(">>")[1] for value in reactions],
-            "catalyst": reference["catalyst"], "ligand": frame["Ligand"], "base": frame["Base"],
-            "additive": frame["Additive"], "yield": frame["Output"],
-        })
-        data_dir = root / "data/buchwald_hartwig" / name
-        data_dir.mkdir(parents=True, exist_ok=True)
-        # The original one-based boundary 2768 corresponds to iloc[:2767].
-        train, test = table.iloc[:2767], table.iloc[2767:]
-        for stage, data in (("train", train), ("test", test)):
-            data.to_csv(data_dir / f"{stage}.csv", index=False)
-        split_dir = f"{name}_split_2768"
-        checkpoint = root / "checkpoints/buchwald_hartwig" / split_dir / "checkpoint-1730-epoch-10"
-        shutil.copyfile(root / "tokenizer/vocab.txt", checkpoint / "vocab.txt")
-        metadata = {
-            "version": 1, "model": "yieldbert", "run": name, "dataset": "buchwald_hartwig_ahneman",
-            "yield_units": "percent", "max_length": 300,
-            "label_transform": {"type": "standardize", "mean": float(train["yield"].mean()),
-                                "std": float(train["yield"].std(ddof=1)), "std_ddof": 1},
-            "data_sha256": {stage: sha256(data_dir / f"{stage}.csv") for stage in ("train", "test")},
-            "split": {"method": "official_random_70_30", "sheet": name, "train": 2767,
-                      "val": 0, "test": 1188, "zero_based_boundary": 2767},
-            "source_revision": YIELDS_REVISION, "source_workbook_sha256": sha256(workbook),
-            "reaction_builder": "official rxn_yields.data.generate_buchwald_hartwig_rxns frozen molecule catalog",
-            "rdkit_version": reference["rdkit_version"],
-            "chemistry_reference_sha256": sha256(reference_path),
-        }
-        write_json(checkpoint / "benchmark.json", metadata)
-        write_json(data_dir / "benchmark_data.json", metadata)
-        runs.append({"name": name, "checkpoint": checkpoint.relative_to(root).as_posix(),
-                     "data_dir": data_dir.relative_to(root).as_posix()})
-        print(f"[data] {name}: train={len(train)}, test={len(test)}", flush=True)
-    manifest = {"version": 1, "model": "yieldbert", "dataset": "buchwald_hartwig_ahneman",
-                "yield_units": "percent", "runs": runs}
-    write_json(root / "benchmark.json", manifest)
-    write_json(root / "official_reference.json", official_reference(root / "source/official_evaluation.ipynb"))
-    print(f"Prepared manifest: {root / 'benchmark.json'}", flush=True)
-    return manifest
+    frame = pd.read_excel(workbook, sheet_name="FullCV_01")
+    if len(frame) != 3955 or build_official_reactions(frame, reference)[:5] != reference["official_example_reactions"]:
+        raise ValueError("BH source size or chemistry differs from the frozen reference")
+    shutil.copyfile(root / "tokenizer/vocab.txt", root / "pretrained/bert_pretrained/vocab.txt")
+    source = {"path": "Dreher_and_Doyle_input_data.xlsx", "format": "buchwald_hartwig",
+              "sheet_name": "FullCV_01", "sha256": sha256(workbook), "yield_units": "percent",
+              "reaction_reference": "../../source/bh_smiles_reference.json",
+              "reaction_reference_sha256": sha256(root / "source/bh_smiles_reference.json")}
+    paths = generate_random_splits(root / "data/Buchwald-Hartwig", source, len(frame),
+                                   repeats=repeats, seed=seed, dataset="buchwald_hartwig_ahneman")
+    # Remove only the superseded generated CSV splits and top-level run manifest.
+    legacy = root / "data/buchwald_hartwig"
+    if legacy.is_dir():
+        shutil.rmtree(legacy)
+    (root / "benchmark.json").unlink(missing_ok=True)
+    for ratio in ("70_30", "50_50", "30_70", "20_80", "10_90", "05_95"):
+        old_directory = root / "data/Buchwald-Hartwig" / ratio
+        if old_directory.is_dir():
+            shutil.rmtree(old_directory)
+    for path in paths:
+        specs = read_index_splits(path)
+        spec = specs[0]
+        print(f"[split] {path.relative_to(root)}: repeats={len(specs)} train={len(spec['row_indices']['train'])} "
+              f"test={len(spec['row_indices']['test'])}", flush=True)
+    return paths
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    prepare = commands.add_parser("prepare", help="Download official BH assets and export ten original splits")
+    prepare = commands.add_parser("prepare", help="Prepare MLM weights and six ratios of random index splits")
     prepare.add_argument("--asset-dir", default=str(ROOT / "models/yieldbert"))
     prepare.add_argument("--workers", type=int, default=4)
+    prepare.add_argument("--repeats", type=int, default=5)
+    prepare.add_argument("--seed", type=int, default=42, help="Split seeds: seed through seed + repeats - 1")
     args = parser.parse_args(argv)
-    if args.workers < 1:
-        parser.error("workers must be positive")
-    prepare_assets(args.asset_dir, workers=args.workers)
+    if args.workers < 1 or args.repeats < 1 or args.seed < 0:
+        parser.error("workers/repeats must be positive and seed must be nonnegative")
+    prepare_assets(args.asset_dir, workers=args.workers, repeats=args.repeats, seed=args.seed)
 
 
 if __name__ == "__main__":

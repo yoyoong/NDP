@@ -1,6 +1,6 @@
 """Shared setup, training, validation, and evaluation workflows.
 
-CLI argument handling stays in train.py, evaluate.py, and src/recommend.py.
+CLI argument handling stays in train.py and the task commands under src/.
 Models, datasets, and metric/report implementations live in their own packages.
 """
 from __future__ import annotations
@@ -35,7 +35,7 @@ def configuration(path,mode=None,*,for_training=False,data_dir=None,representati
         if value is not None:
             config.setdefault("data",{})[key]=value
     if not config.get("data",{}).get("data_dir"):
-        raise ValueError("Set data.data_dir to a prepared split, e.g. data/buchwald_hartwig_ahneman/Random1; "
+        raise ValueError("Set data.data_dir to a prepared split, e.g. data/buchwald_hartwig_ahneman/Random_split_70_30/Random1; "
                          "prepare it first with python -m src.data.prepare_data --config configs/data.yaml")
     config=resolve_dataset_config(config)
     minimum=config["data"].get("min_task_size",1)
@@ -450,7 +450,7 @@ def evaluate_task(model,task,percentages,*,repeats,num_samples,sampling_steps,et
 
 
 def evaluate(model, tasks, config, *, split="test", num_samples=None, sampling_steps=None,
-             repeats=None, return_details=False, verbose=False):
+             repeats=None, context_percentages=None, return_details=False, verbose=False):
     """Return predictions and scores AFTER repeat averaging.
 
     ``return_details`` additionally returns per-repeat metrics and Context rows.
@@ -461,13 +461,14 @@ def evaluate(model, tasks, config, *, split="test", num_samples=None, sampling_s
     num_samples = int(settings.get("num_samples", 32)) if num_samples is None else num_samples
     sampling_steps = int(settings.get("sampling_steps", 20)) if sampling_steps is None else sampling_steps
     repeats = int(settings.get("repeats", 1)) if repeats is None else repeats
+    percentages = model.validation_context_percentages if context_percentages is None else context_percentages
     interval = float(settings.get("interval_level", .95))
     variance_floor = float(settings.get("variance_floor", 1e-4))
     predictions, metrics, contexts, summaries = [], [], [], []
     for original in tasks:
         task = move_task_to_device(original, model.device)
         rows = evaluate_task(
-            model, task, model.validation_context_percentages,
+            model, task, percentages,
             repeats=repeats, num_samples=num_samples, sampling_steps=sampling_steps, eta=0,
             seed=int(config["seed"]) + 10000,
             sample_batch_size=int(settings.get("sample_batch_size", 8)),
@@ -504,6 +505,82 @@ def evaluate(model, tasks, config, *, split="test", num_samples=None, sampling_s
     if return_details:
         return (*result, pd.DataFrame(metrics), pd.DataFrame(contexts, columns=CONTEXT_COLUMNS))
     return result
+
+
+def run_yield_prediction(args, *, fewshot):
+    """Share sampling and provenance while keeping the two task reports distinct."""
+    from src.metrics.reporting import (
+        make_general_yield_plots, make_fewshot_yield_plots, write_yield_tables,
+    )
+    from src.util.utils import seed_everything, save_json
+
+    task_name = "fewshot_yield_prediction" if fewshot else "general_yield_prediction"
+    config = configuration(args.config)
+    random_split = config["data"]["split_method"] == "random"
+    if random_split == fewshot:
+        command = "general_yield_prediction" if random_split else "fewshot_yield_prediction"
+        raise ValueError(f"This split requires python -m src.{command}; use its saved training config")
+    torch.set_num_threads(4)
+    device = "cpu" if args.cpu or not torch.cuda.is_available() else "cuda"
+    config, data, model = load_run(args.config, args.checkpoint, device)
+    for key in ("repeats", "num_samples", "sampling_steps", "finetune", "finetune_steps", "finetune_lr",
+                "finetune_prior_strength", "finetune_objective"):
+        value = getattr(args, key, None)
+        if value is not None:
+            config["evaluation"][key] = value
+    settings = config["evaluation"]
+    if fewshot:
+        percentages = getattr(args, "context_percentages", None)
+        percentages = list(map(float, model.validation_context_percentages if percentages is None else percentages))
+        if any(p > 0 for p in percentages) and not config["data"].get("use_context", True):
+            raise ValueError("Positive Context levels require a task-split checkpoint trained with Context")
+    else:
+        percentages = [0.0]
+        settings["finetune"] = False
+    adaptation = finetune_options(settings, model=model)
+    checkpoint = Path(args.checkpoint or settings["checkpoint"])
+    print(f"Task={task_name}; checkpoint={checkpoint.resolve()}; device={device}", flush=True)
+    print(f"Context levels={percentages}; repeats={settings.get('repeats', 1)}; finetune={adaptation['finetune']}", flush=True)
+    seed_everything(int(config["seed"]))
+    predictions, by_task, _, contexts = evaluate(
+        model, data.tasks[args.split], config, split=args.split,
+        context_percentages=percentages, return_details=True,
+    )
+    output = local_path(args.output_dir or Path(config["paths"]["output_dir"]) / task_name / args.split)
+    output.mkdir(parents=True, exist_ok=True)
+    summary = write_yield_tables(predictions, by_task, contexts, output, fewshot=fewshot,
+                                 variance_floor=float(settings.get("variance_floor", 1e-4)))
+    split_info = data.summary()
+    metadata = {
+        "task": task_name, "mode": model.mode, "split": args.split,
+        "checkpoint": str(checkpoint.resolve()),
+        "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        "config": config, "context_percentages": percentages,
+        "repeats": int(settings.get("repeats", 1)), "num_samples": int(settings.get("num_samples", 32)),
+        "sampling_steps": int(settings.get("sampling_steps", 20)), "eta": 0,
+        "sample_batch_size": int(settings.get("sample_batch_size", 8)),
+        "context_seed": int(config["seed"]) + 10000,
+        "matmul_precision": torch.get_float32_matmul_precision(), "yield_units": "fraction",
+        "interval_level": float(settings.get("interval_level", .95)),
+        "variance_floor": float(settings.get("variance_floor", 1e-4)),
+        "prediction_type": model.diffusion.prediction_type, "context_adaptation": adaptation,
+        "aggregation": "Pool predictive samples from available repeats per task/context/row_id before scoring.",
+        "uncertainty_aggregation": "Empirical mixture of predictive samples, including between-Context variation.",
+        "summary_aggregation": "Equal-weight task mean and population SD per Context level." if fewshot else "All evaluated rows.",
+        "fixed_targets": "Across Context levels within each repeat; may differ across repeats." if fewshot else "All evaluated rows in every repeat.",
+        "data_split": {key: split_info[key] for key in (
+            "validation_source", "validation_sampling_unit", "train_validation_overlap_rows",
+            "train_test_overlap_rows", "validation_test_overlap_rows",
+        )},
+    }
+    save_json(metadata, output / "evaluation_metadata.json")
+    if fewshot:
+        make_fewshot_yield_plots(predictions, by_task, output)
+    else:
+        make_general_yield_plots(predictions, summary, output)
+    print(summary.to_string(index=False), flush=True)
+    print(f"Saved {task_name} results to {output}", flush=True)
+    return output
 
 
 def validation(model,tasks,config,on_task=None):

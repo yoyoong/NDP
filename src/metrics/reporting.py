@@ -4,7 +4,6 @@ from __future__ import annotations
 import textwrap
 import warnings
 from pathlib import Path
-from shutil import copyfile
 
 import numpy as np
 import pandas as pd
@@ -87,13 +86,11 @@ def _publication_style():
     }
 
 
-def _save_figure(fig, output, stem, *, aliases=()):
-    """Keep the compatible PNG name and add a PDF with embedded TrueType fonts."""
+def _save_figure(fig, output, stem):
+    """Save one raster preview and one vector export per distinct figure."""
     for extension in ("png", "pdf"):
         fig.savefig(output / f"{stem}.{extension}", dpi=600,
                     bbox_inches="tight", pad_inches=.08, facecolor="white")
-        for alias in aliases:
-            copyfile(output / f"{stem}.{extension}", output / f"{alias}.{extension}")
 
 
 def aggregate_task_predictions(task, rows, interval_level, variance_floor):
@@ -152,7 +149,59 @@ def aggregate_task_predictions(task, rows, interval_level, variance_floor):
     return predictions, summary
 
 
-def make_plots(predictions, metrics, output):
+def write_yield_tables(predictions, by_task, contexts, output, *, fewshot, variance_floor=1e-4):
+    """Write pooled general metrics or task/Context reports without duplicate aliases."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    predictions = predictions.drop(columns=["predicted_yield", "std"], errors="ignore")
+    if fewshot:
+        predictions.to_csv(output / "predictions.csv", index=False)
+        contexts.to_csv(output / "contexts.csv", index=False)
+        by_task.to_csv(output / "metrics_by_task.csv", index=False)
+        rows = []
+        for percentage, group in by_task.groupby("context_percentage", sort=True):
+            rows.append({"context_percentage": percentage, "n_tasks": group.task_id.nunique(),
+                         "target_points": int(group.target_points.sum()),
+                         **{name: float(group[name].mean()) for name in METRICS},
+                         **{f"{name}_std": float(group[name].std(ddof=0)) for name in METRICS}})
+        summary = pd.DataFrame(rows)
+        summary.to_csv(output / "metrics_summary.csv", index=False)
+    else:
+        predictions = predictions.drop(columns=["task_id", "task_label", "context_percentage",
+                                                "context_size", "finetune_applied"], errors="ignore")
+        predictions.to_csv(output / "predictions.csv", index=False)
+        scores = regression_metrics_from_summary(predictions.true_yield, predictions.prediction_mean,
+            predictions.prediction_std, predictions.lower, predictions.upper, variance_floor)
+        summary = pd.DataFrame([{"target_points": len(predictions), **scores}])
+        summary.to_csv(output / "metrics.csv", index=False)
+    return summary
+
+
+def make_general_yield_plots(predictions, metrics, output):
+    """A single parity plot for general prediction; no Context comparison curves."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    with plt.rc_context(_publication_style()):
+        fig, ax = plt.subplots(figsize=(4.1, 4.1), layout="constrained")
+        try:
+            ax.scatter(predictions.true_yield, predictions.prediction_mean, s=10, alpha=.55,
+                       color=PLOT_COLORS[0], linewidths=0, rasterized=True)
+            ax.plot([0, 1], [0, 1], "--", color="#707070", linewidth=.9)
+            ax.set(xlim=(0, 1), ylim=(0, 1), aspect="equal", xlabel="True yield", ylabel="Predicted yield",
+                   title=f"General yield prediction (n = {len(predictions)})")
+            scores = metrics.iloc[0]
+            ax.text(.05, .95, f"R² = {scores.r2:.3f}\nMAE = {scores.mae:.3f}\nRMSE = {scores.rmse:.3f}",
+                    va="top", transform=ax.transAxes, fontsize=8)
+            _save_figure(fig, output, "predicted_vs_true")
+        finally:
+            plt.close(fig)
+
+
+def make_fewshot_yield_plots(predictions, metrics, output):
     """Arial-preferred, muted task colors and publication prediction exports.
 
     Keep every Context level for a task on one row, expanding the figure width
@@ -209,13 +258,13 @@ def make_plots(predictions, metrics, output):
                                 va="top", transform=ax.transAxes, fontsize=8,
                                 bbox=dict(facecolor="white", edgecolor="none", alpha=.85, pad=2))
                 stem = "predicted_vs_true" if page == 1 else f"predicted_vs_true_page_{page}"
-                # Copy the historical alias so both files stay identical,
-                # without rerendering or rerunning the layout calculation.
-                _save_figure(fig, output, stem,
-                             aliases=("yield_predictions",) if page == 1 else ())
+                _save_figure(fig, output, stem)
             finally:
                 plt.close(fig)
+        if ncols < 2:
+            return
         for columns, ylabel, stem in (
+            (["r2"], "R²", "context_size_vs_r2"),
             (["mae", "rmse"], "Prediction error", "context_size_vs_error"),
             (["mean_predictive_std"], "Predictive standard deviation", "uncertainty_vs_context_size"),
         ):

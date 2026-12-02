@@ -10,7 +10,8 @@ from typing import Optional
 import yaml
 
 
-def configure_cuda_from_cli(section: str, default_config: str = "configs/ndp_yield_random.yaml") -> Optional[str]:
+def configure_cuda_from_cli(section: str, default_config: str = "configs/ndp_yield_random.yaml", *,
+                            argv=None) -> Optional[str]:
     """Restrict CUDA visibility before PyTorch performs its lazy device checks.
 
     CLI flags take precedence. An existing scheduler-provided
@@ -20,7 +21,7 @@ def configure_cuda_from_cli(section: str, default_config: str = "configs/ndp_yie
     bootstrap.add_argument("--config", default=default_config)
     bootstrap.add_argument("--gpu", default=None)
     bootstrap.add_argument("--cpu", action="store_true")
-    args, _ = bootstrap.parse_known_args()
+    args, _ = bootstrap.parse_known_args(argv)
 
     if args.cpu:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""

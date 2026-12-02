@@ -20,12 +20,5 @@ def versioned_name(name: str, version: str = "") -> str:
 TRAINING_NAMES = {
     "best.ckpt": "best.ckpt", "last.ckpt": "last.ckpt",
 }
-EVALUATION_NAMES = (
-    "evaluation_metadata.json", "contexts.csv", "predictions.csv", "metrics_by_task_context.csv",
-    "metrics_summary.csv", "predicted_vs_true.png", "context_size_vs_error.png",
-    "uncertainty_vs_context_size.png",
-)
-
-
 def training_names(version: str = "") -> dict[str, str]:
     return {key: versioned_name(value, version) for key, value in TRAINING_NAMES.items()}

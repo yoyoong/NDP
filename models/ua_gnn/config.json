@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "model": "ua_gnn",
+  "architecture": {
+    "node_in_feats": 43,
+    "edge_in_feats": 8,
+    "hidden_feats": 64,
+    "readout_feats": 1024,
+    "predict_hidden_feats": 512,
+    "message_steps": 3,
+    "set2set_steps": 3,
+    "dropout": 0.1
+  },
+  "graph_cache": "data/Buchwald-Hartwig/molecule_graphs.npz",
+  "graph_cache_sha256": "464cc2034fd0e5837270c737a3ab94e262c6cdb7d8f3f438a01ac5002308ec55",
+  "mc_dropout_passes": 30,
+  "upstream_revision": "4cef5d5982b39525ab06846b054618a9f5fbb46b"
+}

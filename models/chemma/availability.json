@@ -1,0 +1,162 @@
+{
+  "model": "Chemma from Large language models to accelerate organic chemistry synthesis",
+  "paper_doi": "10.1038/s42256-025-01066-y",
+  "availability": "blocked_without_verified_Chemma_SFT_checkpoint_or_complete_BH_features",
+  "code_archive_sha256": "18218e86aec084340a5dbd1c68ed4d4ca92b3e8acde10192b36259a9870032e0",
+  "code_archive_md5": "c8b74e0a92d9f805a9e7892a50e66f34",
+  "code_archive_bytes": 2730354,
+  "weight_files_in_official_archive": [],
+  "stage_1": "full supervised fine-tuning of Llama-2-7B on reaction instruction data",
+  "stage_2": "MLP 4096->1024->512->256->128->1, LeakyReLU, MSE, frozen last-token reaction embeddings",
+  "official_yield_example_features": 8,
+  "official_yield_example_domain": "literature carbonylation; not BH HTE",
+  "official_yield_feature_manifest_entries": 2518,
+  "BH_reactions_required": 3955,
+  "related_author_llama_model": {
+    "id": "yuyuc/llama-7b-instruct-base-chem",
+    "gated": "manual",
+    "created": "2023-06-19",
+    "paper_checkpoint_identity": "not established",
+    "access": "401 without approved account"
+  },
+  "unrelated_model_not_used": "yerevann/chemma-2b (Gemma-based small molecule optimization)",
+  "training_issues": [
+    "run_llama2_7b.sh points to local llama3_8b_instruct",
+    "LmChemDataset ignores --data_path and references unpublished local /home/parrot_instruction_condition_train.json",
+    "HF yuyuc/chem-llama-instruct has uppercase INSTRUCTION/RESPONSE fields; loader expects instruction/output",
+    "no provided complete BH HTE Chemma features or verified Chemma-SFT checkpoint"
+  ],
+  "records": {
+    "code": {
+      "id": 15295848,
+      "files": [
+        {
+          "key": "Chemma.zip",
+          "size": 2730354,
+          "checksum": "md5:c8b74e0a92d9f805a9e7892a50e66f34",
+          "links": {
+            "self": "https://zenodo.org/api/records/15295848/files/Chemma.zip/content"
+          }
+        }
+      ]
+    },
+    "yield_examples": {
+      "id": 15166339,
+      "files": [
+        {
+          "key": "rxn_35_features.pkl",
+          "size": 14732862,
+          "checksum": "md5:f8768fa7d2c6c8b6cba6de12ecd554dc",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166339/files/rxn_35_features.pkl/content"
+          }
+        },
+        {
+          "key": "rxn_38_features.pkl",
+          "size": 14479411,
+          "checksum": "md5:aead7bf901d450901a3b716a17ec3ba5",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166339/files/rxn_38_features.pkl/content"
+          }
+        },
+        {
+          "key": "rxn_6_features.pkl",
+          "size": 14817857,
+          "checksum": "md5:2effb668879853f6f98c749a6b1d3dde",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166339/files/rxn_6_features.pkl/content"
+          }
+        },
+        {
+          "key": "rxn_24_features.pkl",
+          "size": 12148145,
+          "checksum": "md5:6576c206238b7a177fd500dd68bff795",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166339/files/rxn_24_features.pkl/content"
+          }
+        },
+        {
+          "key": "rxn_41_features.pkl",
+          "size": 14903117,
+          "checksum": "md5:2eed648c9d78ad8c7f44615d5ff1dd58",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166339/files/rxn_41_features.pkl/content"
+          }
+        },
+        {
+          "key": "reaction_feat.txt",
+          "size": 54286,
+          "checksum": "md5:6a97628e3c42fc9c3643cd910d1298a6",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166339/files/reaction_feat.txt/content"
+          }
+        },
+        {
+          "key": "instruct_literature_data.json",
+          "size": 1913160,
+          "checksum": "md5:4b38bd59a2d156f03a9414a11344ce7e",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166339/files/instruct_literature_data.json/content"
+          }
+        },
+        {
+          "key": "rxn_37_features.pkl",
+          "size": 15594350,
+          "checksum": "md5:892e4af36ecf2b40f8985ae72e87ac97",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166339/files/rxn_37_features.pkl/content"
+          }
+        },
+        {
+          "key": "rxn_15_features.pkl",
+          "size": 14732862,
+          "checksum": "md5:d1ac262662f6ef1fc6f05eefe22430c6",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166339/files/rxn_15_features.pkl/content"
+          }
+        },
+        {
+          "key": "rxn_47_features.pkl",
+          "size": 17301698,
+          "checksum": "md5:8bedfb618155c7b63f451ed07e41333c",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166339/files/rxn_47_features.pkl/content"
+          }
+        }
+      ]
+    },
+    "retrosynthesis_instructions": {
+      "id": 15166275,
+      "files": [
+        {
+          "key": "uspto_50k_retro_instruction_test.json",
+          "size": 2582406,
+          "checksum": "md5:d43f254492ee67c4150244e7c084431c",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166275/files/uspto_50k_retro_instruction_test.json/content"
+          }
+        },
+        {
+          "key": "uspto_50k_retro_instruction_all.json",
+          "size": 25823884,
+          "checksum": "md5:fd21ee50ac1b998ebf64cdc5346bc1ca",
+          "links": {
+            "self": "https://zenodo.org/api/records/15166275/files/uspto_50k_retro_instruction_all.json/content"
+          }
+        }
+      ]
+    }
+  },
+  "reviewed_date": "2026-12-01",
+  "benchmark_registered": false,
+  "sft_dataset": {
+    "id": "yuyuc/chem-llama-instruct",
+    "revision": "ec160a6405383a314ddb598bf050a2f1c145d773",
+    "num_examples": 1711725,
+    "fields": [
+      "INSTRUCTION",
+      "RESPONSE"
+    ],
+    "same_as_paper_training_corpus": "not established"
+  }
+}
