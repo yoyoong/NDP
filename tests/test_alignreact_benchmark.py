@@ -13,11 +13,11 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-from src.benchmark.alignreact import (
+from benchmark.models.alignreact.yield_prediction import (
     ARCHITECTURE, ASSET_FILES, RUNTIME_FILES, VARIANT, build_network, load_condition_pretrained,
     load_graphs, reaction_rows, yield_loss,
 )
-from src.benchmark.util import (
+from benchmark.util import (
     YieldData, build_official_reactions, fit_predictor, generate_random_splits, make_predictor,
     read_index_splits, read_json, resolve_runs, sha256, write_json,
 )
@@ -30,14 +30,14 @@ TINY = {**ARCHITECTURE, "dim": 8, "heads": 2, "local_heads": 1, "n_layer": 1,
 class AlignReactBenchmarkTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.prepared = ROOT / "models/alignreact/pretrained/condition_gin"
+        cls.prepared = ROOT / "benchmark/models/alignreact/pretrained/condition_gin"
         if not (cls.prepared / "config.json").exists():
-            raise unittest.SkipTest("Run python -m src.benchmark.alignreact prepare first")
+            raise unittest.SkipTest("Run python -m benchmark.models.alignreact.yield_prediction prepare first")
         cls.reference = read_json(cls.prepared / "bh_input_reference.json")
         cls.graphs = load_graphs(cls.prepared / "graphs.npz")
-        cls.data = ROOT / "models/alignreact/data/Buchwald-Hartwig"
+        cls.data = ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman"
         cls.frame = pd.read_excel(cls.data / "Dreher_and_Doyle_input_data.xlsx", sheet_name="FullCV_01")
-        cls.reactions = build_official_reactions(cls.frame, read_json(ROOT / "models/alignreact/source/bh_smiles_reference.json"))
+        cls.reactions = build_official_reactions(cls.frame, read_json(ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman/bh_smiles_reference.json"))
 
     def setUp(self):
         directory = ROOT / "outputs/validation"
@@ -68,7 +68,7 @@ class AlignReactBenchmarkTests(unittest.TestCase):
                 return None
             def visit_ImportFrom(self, node):
                 return None
-        source = ROOT / "models/alignreact/source"
+        source = ROOT / "benchmark/models/alignreact/source"
         for name in RUNTIME_FILES:
             current = StripImports().visit(ast.parse((source / name).read_text()))
             upstream = StripImports().visit(ast.parse((source / "upstream" / name).read_text()))
@@ -84,7 +84,7 @@ class AlignReactBenchmarkTests(unittest.TestCase):
             load_condition_pretrained(model, state)
 
     def test_cached_graphs_match_official_atom_mapping_and_condition_graphs(self):
-        from models.alignreact.source.utils.Dataset import CNYieldDataset
+        from benchmark.models.alignreact.source.utils.Dataset import CNYieldDataset
 
         observed = reaction_rows(self.reactions, self.reference, self.graphs)
         self.assertEqual(len(observed), 3955)
@@ -115,8 +115,8 @@ class AlignReactBenchmarkTests(unittest.TestCase):
 
     def test_local_pooling_heads_mask_only_non_reaction_center_atoms(self):
         import torch
-        from models.alignreact.source.utils.Dataset import cn_colfn
-        from models.alignreact.source.utils.tensor_utils import generate_local_global_mask
+        from benchmark.models.alignreact.source.utils.Dataset import cn_colfn
+        from benchmark.models.alignreact.source.utils.tensor_utils import generate_local_global_mask
 
         reac, prod, _, _ = cn_colfn(reaction_rows(self.reactions[:2], self.reference, self.graphs))
         mask = generate_local_global_mask(reac, prod, 1, 8, 4)
@@ -143,7 +143,7 @@ class AlignReactBenchmarkTests(unittest.TestCase):
         with redirect_stdout(StringIO()):
             predictor = fit_predictor("alignreact", self.root, data, device="cpu", batch_size=3,
                 output_dir=self.root / "weights", epochs=1, train_batch_size=3)
-        with patch("src.benchmark.alignreact.forward_batch", return_value=logits):
+        with patch("benchmark.models.alignreact.yield_prediction.forward_batch", return_value=logits):
             np.testing.assert_allclose(predictor.predict(self.reactions[:3]), [1., 25., 99.], atol=1e-5)
 
     def test_training_reloads_portably_and_rejects_wrong_assets_or_split_roles(self):
@@ -177,7 +177,7 @@ class AlignReactBenchmarkTests(unittest.TestCase):
             make_predictor("alignreact", moved, None, device="cpu", batch_size=2)
 
     def test_common_task_trains_and_reevaluates_two_folds(self):
-        from src.benchmark.yield_prediction import main
+        from benchmark.yield_prediction_benchmark import main
 
         self.assets()
         pd.DataFrame({"reaction_smiles": self.reactions[:12], "yield": np.arange(12) * 8.}).to_csv(self.root / "data.csv", index=False)
@@ -197,7 +197,7 @@ class AlignReactBenchmarkTests(unittest.TestCase):
             self.assertEqual(metadata["split_identity"], run["identity"])
 
     def test_defaults_expand_all_five_repetitions(self):
-        from src.benchmark.yield_prediction import main
+        from benchmark.yield_prediction_benchmark import main
 
         path = generate_random_splits(self.root, {"path": "data.csv"}, 100, train_percentages=(70,), repeats=5, dataset="toy")[0]
         frame, torch = Mock(), Mock()
@@ -207,8 +207,8 @@ class AlignReactBenchmarkTests(unittest.TestCase):
             self.assertEqual((args.epochs, args.train_batch_size, args.batch_size), (200, 128, 128))
             return {"model": "alignreact", "run": run["name"], "ratio": "70_30", "split": "test", "r2": .9, "mae": 3., "rmse": 4.}
         with patch.dict(sys.modules, {"torch": torch, "pandas": SimpleNamespace(DataFrame=lambda rows: frame)}), \
-             patch("src.benchmark.yield_prediction.evaluate_run", side_effect=score) as evaluator, \
-             patch("src.benchmark.yield_prediction.summarize_metrics", return_value=[{"n_runs": 5}]), \
+             patch("benchmark.yield_prediction_benchmark.evaluate_run", side_effect=score) as evaluator, \
+             patch("benchmark.yield_prediction_benchmark.summarize_metrics", return_value=[{"n_runs": 5}]), \
              patch("importlib.metadata.version", return_value="test"), redirect_stdout(StringIO()):
             main(["--model", "alignreact", "--checkpoint", str(self.root), "--split-json", str(path),
                   "--cpu", "--output-dir", str(self.root / "results")])
@@ -220,11 +220,8 @@ class AlignReactBenchmarkTests(unittest.TestCase):
         for path in paths:
             actual = read_index_splits(path)
             self.assertEqual(len(actual), 5)
-            for model in ("yieldbert", "ua_gnn", "t5chem", "reamvp", "hiclr"):
-                expected = read_index_splits(ROOT / "models" / model / "data/Buchwald-Hartwig" / path.name)
-                for a, b in zip(actual, expected):
-                    self.assertEqual(a["identity"], b["identity"])
-                    self.assertEqual(a["row_indices"], b["row_indices"])
+            for spec in actual:
+                self.assertEqual(spec["definition"]["source"]["reaction_reference"], "bh_smiles_reference.json")
         self.assertEqual(len(resolve_runs(split_json=paths, model="alignreact", checkpoint=self.prepared)), 30)
 
 

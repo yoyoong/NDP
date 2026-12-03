@@ -13,11 +13,11 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-from src.benchmark.reamvp import (
+from benchmark.models.reamvp.yield_prediction import (
     ARCHITECTURE, STATE_KEYS, _collate, archive_molecules, build_network, encode_reactions,
     graph_bank, load_components, load_graph_cache, reaction_components, read_graph_archive, save_graph_cache,
 )
-from src.benchmark.util import (
+from benchmark.util import (
     YieldData, fit_predictor, generate_random_splits, make_predictor, read_index_splits,
     read_json, resolve_runs, sha256, write_json,
 )
@@ -46,7 +46,7 @@ def original_model(settings):
     import torch.nn as nn
     import dgl
     from dgl.nn.pytorch import GraphConv, AvgPooling
-    from models.reamvp.source.rnn import EmbedLSTMSMILES, EmbedGRUSMILES, GeoLSTM, GeoGRU, MLP
+    from benchmark.models.reamvp.source.rnn import EmbedLSTMSMILES, EmbedGRUSMILES, GeoLSTM, GeoGRU, MLP
 
     context = {"torch": torch, "nn": nn, "F": torch.nn.functional,
                "Embedding": nn.Embedding, "Linear": nn.Linear, "ModuleList": nn.ModuleList,
@@ -56,7 +56,7 @@ def original_model(settings):
                "EmbedLSTMSMILES": EmbedLSTMSMILES, "EmbedGRUSMILES": EmbedGRUSMILES,
                "GeoLSTM": GeoLSTM, "GeoGRU": GeoGRU, "MLP": MLP, "optim": torch.optim}
     for name, selected in [("schnet.py", None), ("reaction.py", {"ReactionSLModel", "FinetuneModel"})]:
-        path = ROOT / "models/reamvp/source" / name
+        path = ROOT / "benchmark/models/reamvp/source" / name
         nodes = [node for node in ast.parse(path.read_text()).body
                  if isinstance(node, ast.ClassDef) and (selected is None or node.name in selected)]
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), context)
@@ -82,15 +82,15 @@ class ReaMVPBenchmarkTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=directory, prefix="reamvp-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        if not (ROOT / "models/reamvp/source/rnn.py").is_file():
-            self.skipTest("Run python -m src.benchmark.reamvp prepare first")
+        if not (ROOT / "benchmark/models/reamvp/source/rnn.py").is_file():
+            self.skipTest("Run python -m benchmark.models.reamvp.yield_prediction prepare first")
 
     def assets(self):
         import torch
 
         torch.set_num_threads(1)
         torch.manual_seed(71)
-        self.vocab = read_json(ROOT / "models/reamvp/pretrained/rnn_geo/vocab.json")
+        self.vocab = read_json(ROOT / "benchmark/models/reamvp/pretrained/rnn_geo/vocab.json")
         self.catalog = toy_catalog()
         cache = self.root / "molecules.npz"
         save_graph_cache(self.catalog, cache)
@@ -164,7 +164,7 @@ class ReaMVPBenchmarkTests(unittest.TestCase):
             import dgl
         except ImportError:
             self.skipTest("Install DGL 1.1.3 only for optional upstream graph extraction parity")
-        source = ROOT / "models/reamvp/data/Buchwald-Hartwig/official_BH_graphs.pt"
+        source = ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman/reamvp/official_BH_graphs.pt"
         extracted = archive_molecules(read_graph_archive(source))
         with source.open("rb") as handle:
             reference = pickle.load(handle)[2]
@@ -203,7 +203,7 @@ class ReaMVPBenchmarkTests(unittest.TestCase):
             model = build(**settings)
             model.register_forward_pre_hook(lambda module, inputs: modes.append((module.training, torch.is_grad_enabled())))
             return model
-        with patch("src.benchmark.reamvp.build_network", side_effect=record):
+        with patch("benchmark.models.reamvp.yield_prediction.build_network", side_effect=record):
             predictor = fit_predictor("reamvp", self.root, train, device="cpu", batch_size=2,
                                       output_dir=self.root / "trained", epochs=2, train_batch_size=2,
                                       split_identity="toy-identity")
@@ -228,7 +228,7 @@ class ReaMVPBenchmarkTests(unittest.TestCase):
             make_predictor("reamvp", self.root / "trained", None, device="cpu", batch_size=2)
 
     def test_common_task_trains_and_reevaluates_two_real_tiny_models(self):
-        from src.benchmark.yield_prediction import main
+        from benchmark.yield_prediction_benchmark import main
 
         self.assets()
         source = self.root / "source.csv"
@@ -254,7 +254,7 @@ class ReaMVPBenchmarkTests(unittest.TestCase):
             self.assertEqual((initial["n_train"], initial["n_evaluated"]), (4, 4))
 
     def test_shared_cli_recipe_expands_one_json_to_five_repetitions(self):
-        from src.benchmark.yield_prediction import main
+        from benchmark.yield_prediction_benchmark import main
 
         path = generate_random_splits(self.root, {"path": "source.csv"}, 100,
                                       train_percentages=(70,), repeats=5, dataset="toy")[0]
@@ -267,34 +267,30 @@ class ReaMVPBenchmarkTests(unittest.TestCase):
             return {"model": "reamvp", "run": run["name"], "ratio": "70_30", "split": "test",
                     "r2": .9, "mae": 3., "rmse": 4.}
         with patch.dict(sys.modules, {"torch": torch, "pandas": SimpleNamespace(DataFrame=lambda rows: frame)}), \
-             patch("src.benchmark.yield_prediction.evaluate_run", side_effect=score) as evaluator, \
-             patch("src.benchmark.yield_prediction.summarize_metrics", return_value=[{"n_runs": 5}]), \
+             patch("benchmark.yield_prediction_benchmark.evaluate_run", side_effect=score) as evaluator, \
+             patch("benchmark.yield_prediction_benchmark.summarize_metrics", return_value=[{"n_runs": 5}]), \
              patch("importlib.metadata.version", return_value="test"), redirect_stdout(StringIO()):
             main(["--model", "reamvp", "--checkpoint", str(self.root), "--split-json", str(path),
                   "--cpu", "--output-dir", str(self.root / "results")])
         self.assertEqual(evaluator.call_count, 5)
 
     def test_prepared_tokens_geometry_and_all_thirty_index_identities_match(self):
-        root = ROOT / "models/reamvp"
-        raw = read_graph_archive(root / "data/Buchwald-Hartwig/official_BH_graphs.pt")
+        root = ROOT / "benchmark/models/reamvp"
+        raw = read_graph_archive(ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman/reamvp/official_BH_graphs.pt")
         vocab = read_json(root / "pretrained/rnn_geo/vocab.json")
         reactions = [".".join(row[0][:6]) + ">>" + row[0][6] for row in raw[0]]
         tokens, _ = encode_reactions(reactions, vocab)
         self.assertEqual(tokens, [row[1] for row in raw[0]])
-        cache = load_graph_cache(root / "data/Buchwald-Hartwig/molecule_graphs.npz")
+        cache = load_graph_cache(ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman/reamvp/molecule_graphs.npz")
         original = archive_molecules(raw)
         for name in cache:
             for key in cache[name]:
                 np.testing.assert_array_equal(cache[name][key], original[name][key])
-        paths = sorted((root / "data/Buchwald-Hartwig").glob("split_*_random_5.json"))
+        paths = sorted((ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman").glob("split_*_random_5.json"))
         self.assertEqual(len(paths), 6)
         for path in paths:
             current = read_index_splits(path)
-            other = read_index_splits(ROOT / "models/yieldbert/data/Buchwald-Hartwig" / path.name)
             self.assertEqual(len(current), 5)
-            for a, b in zip(current, other):
-                self.assertEqual(a["identity"], b["identity"])
-                self.assertEqual(a["row_indices"], b["row_indices"])
         self.assertEqual(len(resolve_runs(split_json=paths, model="reamvp", checkpoint=self.root)), 30)
 
 

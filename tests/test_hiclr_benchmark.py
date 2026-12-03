@@ -11,10 +11,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-from src.benchmark.hiclr import (
+from benchmark.models.hiclr.yield_prediction import (
     ARCHITECTURE, VARIANT, _bh_input_reference, build_network, collate, encode_reactions, load_pretrained,
 )
-from src.benchmark.util import (
+from benchmark.util import (
     YieldData, build_official_reactions, fit_predictor, generate_random_splits, make_predictor,
     read_index_splits, read_json, resolve_runs, sha256, write_json,
 )
@@ -34,9 +34,9 @@ class HiCLRBenchmarkTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=directory, prefix="hiclr-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.prepared = ROOT / "models/hiclr/pretrained/hiclr"
+        self.prepared = ROOT / "benchmark/models/hiclr/pretrained/hiclr"
         if not (self.prepared / "vocab.json").is_file():
-            self.skipTest("Run python -m src.benchmark.hiclr prepare first")
+            self.skipTest("Run python -m benchmark.models.hiclr.yield_prediction prepare first")
         self.vocab = read_json(self.prepared / "vocab.json")
 
     def assets(self):
@@ -56,7 +56,7 @@ class HiCLRBenchmarkTests(unittest.TestCase):
     def test_every_released_learned_backbone_tensor_is_loaded(self):
         import torch
 
-        raw = torch.load(ROOT / "models/hiclr/pretrained/model_pretrain_best_mAP.pt", map_location="cpu", weights_only=False)["model"]
+        raw = torch.load(ROOT / "benchmark/models/hiclr/pretrained/model_pretrain_best_mAP.pt", map_location="cpu", weights_only=False)["model"]
         model = build_network(self.vocab)
         report = load_pretrained(model, raw)
         observed = model.encoder.state_dict()
@@ -144,7 +144,7 @@ class HiCLRBenchmarkTests(unittest.TestCase):
             make_predictor("hiclr", output, None, device="cpu", batch_size=2)
 
     def test_common_task_trains_and_reevaluates_two_independent_folds(self):
-        from src.benchmark.yield_prediction import main
+        from benchmark.yield_prediction_benchmark import main
 
         self.assets()
         pd.DataFrame({"reaction_smiles": REACTIONS * 4, "yield": [10., 70., 95.] * 4}).to_csv(self.root / "data.csv", index=False)
@@ -167,7 +167,7 @@ class HiCLRBenchmarkTests(unittest.TestCase):
             self.assertEqual(metadata["training"]["n_train"], 6)
 
     def test_shared_defaults_expand_all_five_repetitions(self):
-        from src.benchmark.yield_prediction import main
+        from benchmark.yield_prediction_benchmark import main
 
         path = generate_random_splits(self.root, {"path": "data.csv"}, 100, train_percentages=(70,), repeats=5, dataset="toy")[0]
         frame, torch = Mock(), Mock()
@@ -177,19 +177,19 @@ class HiCLRBenchmarkTests(unittest.TestCase):
             self.assertEqual((args.epochs, args.train_batch_size, args.batch_size), (200, 32, 32))
             return {"model": "hiclr", "run": run["name"], "ratio": "70_30", "split": "test", "r2": .9, "mae": 3., "rmse": 4.}
         with patch.dict(sys.modules, {"torch": torch, "pandas": SimpleNamespace(DataFrame=lambda rows: frame)}), \
-             patch("src.benchmark.yield_prediction.evaluate_run", side_effect=score) as evaluator, \
-             patch("src.benchmark.yield_prediction.summarize_metrics", return_value=[{"n_runs": 5}]), \
+             patch("benchmark.yield_prediction_benchmark.evaluate_run", side_effect=score) as evaluator, \
+             patch("benchmark.yield_prediction_benchmark.summarize_metrics", return_value=[{"n_runs": 5}]), \
              patch("importlib.metadata.version", return_value="test"), redirect_stdout(StringIO()):
             main(["--model", "hiclr", "--checkpoint", str(self.root), "--split-json", str(path),
                   "--cpu", "--output-dir", str(self.root / "results")])
         self.assertEqual(evaluator.call_count, 5)
 
     def test_all_bh_rows_align_by_identity_and_thirty_splits_match_other_models(self):
-        data = ROOT / "models/hiclr/data/Buchwald-Hartwig"
+        data = ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman"
         frame = pd.read_excel(data / "Dreher_and_Doyle_input_data.xlsx", sheet_name="FullCV_01")
-        reactions = build_official_reactions(frame, read_json(ROOT / "models/hiclr/source/bh_smiles_reference.json"))
+        reactions = build_official_reactions(frame, read_json(ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman/bh_smiles_reference.json"))
         # Deliberately reorder the released data to rule out positional alignment.
-        official = pd.read_csv(data / "official_processed.csv").sample(frac=1, random_state=7)
+        official = pd.read_csv(data / "hiclr/official_processed.csv").sample(frac=1, random_state=7)
         reference, labels, _ = _bh_input_reference(reactions, official)
         np.testing.assert_allclose(labels, frame.Output, rtol=0, atol=1e-4)
         self.assertEqual(reference, read_json(self.prepared / "bh_input_reference.json"))
@@ -200,11 +200,9 @@ class HiCLRBenchmarkTests(unittest.TestCase):
         self.assertEqual(len(paths), 6)
         for path in paths:
             observed = read_index_splits(path)
-            for model in ("yieldbert", "ua_gnn", "t5chem", "reamvp"):
-                expected = read_index_splits(ROOT / "models" / model / "data/Buchwald-Hartwig" / path.name)
-                for a, b in zip(observed, expected):
-                    self.assertEqual(a["row_indices"], b["row_indices"])
-                    self.assertEqual(a["identity"], b["identity"])
+            self.assertEqual(len(observed), 5)
+            for spec in observed:
+                self.assertEqual(spec["definition"]["source"]["reaction_reference"], "bh_smiles_reference.json")
         self.assertEqual(len(resolve_runs(split_json=paths, model="hiclr", checkpoint=self.prepared)), 30)
 
 

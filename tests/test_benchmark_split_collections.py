@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from src.benchmark.util import (
+from benchmark.util import (
     definition_identity, read_index_split, read_index_splits, read_json,
     resolve_runs, write_index_splits, write_json,
 )
@@ -75,7 +75,7 @@ class SplitCollectionTests(unittest.TestCase):
             resolve_runs(split_json=[paths[0], paths[0]], model="yieldbert", checkpoint=self.root)
 
     def test_task_cli_evaluates_every_repetition_from_one_json(self):
-        from src.benchmark.yield_prediction import main
+        from benchmark.yield_prediction_benchmark import main
 
         path = self.root / "split_70_30_random_5.json"
         write_index_splits(path, self.splits())
@@ -90,8 +90,8 @@ class SplitCollectionTests(unittest.TestCase):
             return {"model": run["model"], "run": run["name"], "ratio": run["ratio"],
                     "split": args.split, "r2": .9, "mae": 3., "rmse": 4.}
         with patch.dict(sys.modules, {"torch": torch, "pandas": pandas}), \
-             patch("src.benchmark.yield_prediction.evaluate_run", side_effect=score) as evaluator, \
-             patch("src.benchmark.yield_prediction.summarize_metrics", return_value=[{"n_runs": 5}]), \
+             patch("benchmark.yield_prediction_benchmark.evaluate_run", side_effect=score) as evaluator, \
+             patch("benchmark.yield_prediction_benchmark.summarize_metrics", return_value=[{"n_runs": 5}]), \
              patch("importlib.metadata.version", return_value="test"), redirect_stdout(StringIO()):
             main(["--model", "yieldbert", "--mode", "evaluate", "--checkpoint", str(self.root / "{run}"),
                   "--split-json", str(path), "--cpu", "--output-dir", str(output)])

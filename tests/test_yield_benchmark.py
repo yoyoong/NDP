@@ -11,12 +11,12 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from src.benchmark.util import (
+from benchmark.util import (
     build_official_reactions, definition_identity, fit_predictor, generate_random_splits,
     load_index_data, load_yield_data, make_predictor, read_index_split, read_index_splits, read_json,
     resolve_runs, sha256, summarize_metrics, write_json,
 )
-from src.benchmark.yield_prediction import evaluate_run
+from benchmark.yield_prediction_benchmark import evaluate_run
 from src.metrics.regression import point_regression_metrics
 from src.util.artifacts import ROOT
 
@@ -150,7 +150,7 @@ class YieldBenchmarkTests(unittest.TestCase):
             checkpoint_sha256 = "fake-weight-hash"
             def predict(self, reactions):
                 return np.full(len(reactions), 50.)
-        with patch("src.benchmark.yieldbert.train_predictor", return_value=Predictor()) as factory:
+        with patch("benchmark.models.yieldbert.yield_prediction.train_predictor", return_value=Predictor()) as factory:
             rows = [evaluate_run(run, args, "cpu") for run in runs]
         self.assertEqual(factory.call_count, 5)
         self.assertEqual(summarize_metrics(rows)[0]["n_runs"], 5)
@@ -181,7 +181,7 @@ class YieldBenchmarkTests(unittest.TestCase):
             point_regression_metrics([1, 2], [1, np.nan])
 
     def test_official_chemistry_matches_published_examples_without_recanonicalization(self):
-        reference = read_json(ROOT / "models/yieldbert/source/bh_smiles_reference.json")
+        reference = read_json(ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman/bh_smiles_reference.json")
         reactions = build_official_reactions(pd.DataFrame(reference["official_example_rows"]), reference)
         self.assertEqual(reactions, reference["official_example_reactions"])
         self.assertEqual(len(reference["canonical_smiles"]), 44)
@@ -202,7 +202,7 @@ class YieldBenchmarkTests(unittest.TestCase):
                 return np.array([-5., 110.])
         run = {"model": "yieldbert", "name": "50_50_Random1", "checkpoint": str(self.root / "pretrained"),
                "split_json": str(path)}
-        with patch("src.benchmark.yieldbert.train_predictor", return_value=Predictor()) as factory:
+        with patch("benchmark.models.yieldbert.yield_prediction.train_predictor", return_value=Predictor()) as factory:
             row = evaluate_run(run, args, "cpu")
         self.assertEqual(row["r2"], 1.)
         self.assertEqual(row["mae"], 0.)
@@ -221,7 +221,7 @@ class YieldBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not trained on this index split"):
             evaluate_run(run, args, "cpu")
         write_json(self.root / "pretrained/benchmark.json", {"split_identity": read_json(path)["identity"]})
-        with patch("src.benchmark.yieldbert.create_predictor", return_value=Predictor()):
+        with patch("benchmark.models.yieldbert.yield_prediction.create_predictor", return_value=Predictor()):
             self.assertEqual(evaluate_run(run, args, "cpu")["r2"], 1.)
         args.split = "val"
         with self.assertRaisesRegex(ValueError, "no validation set"):

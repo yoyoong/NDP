@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import yaml
 
-import src.scripts.random_yield_prediction as batch
+import src.scripts.run_yield_prediction as batch
 
 
 class RandomYieldPredictionScriptTests(unittest.TestCase):
@@ -21,7 +21,7 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="ndp-random-script-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        for target in ("src.scripts.random_yield_prediction.ROOT", "src.util.artifacts.ROOT"):
+        for target in ("src.scripts.run_yield_prediction.ROOT", "src.util.artifacts.ROOT"):
             patcher = patch(target, self.root)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -64,6 +64,10 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
         self.assertEqual(config["training"]["validation_seed"], seed)
         if "-m" not in command:
             weights = Path(command[command.index("--checkpoint-dir") + 1])
+            self.assertNotIn("--resume", command)
+            self.assertFalse((weights / "best-ndp.ckpt").exists())
+            self.assertFalse((weights / "last-ndp.ckpt").exists())
+            self.assertFalse((weights / "config-ndp.yaml").exists())
             weights.mkdir(parents=True, exist_ok=True)
             (weights / "config-ndp.yaml").write_text(yaml.safe_dump(config))
             (weights / "best-ndp.ckpt").touch()
@@ -104,13 +108,39 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
                 self.assertAlmostEqual(float(row[f"{metric}_mean"]), statistics.mean(values))
                 self.assertAlmostEqual(float(row[f"{metric}_std"]), statistics.pstdev(values))
         with patch.object(batch.subprocess, "run") as run:
-            self.run_cli("--resume")
             self.run_cli("--aggregate-only")
             run.assert_not_called()
-        with self.assertRaises(FileExistsError):
+        with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess) as run:
             self.run_cli()
-        with self.assertRaisesRegex(ValueError, "settings changed"):
-            self.run_cli("--resume", "--num-samples", "8")
+        self.assertEqual(run.call_count, 20)
+
+    def test_changed_config_replaces_old_results_without_reading_old_plan_or_state(self):
+        with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess):
+            output = self.run_cli()
+        (output / "experiment.json").write_text("invalid old JSON")
+        for state in output.glob("*/repeat_*/state.json"):
+            state.write_text("invalid old state")
+        marker = next(output.glob("*/repeat_1_*/evaluation")) / "stale_plot.png"
+        marker.touch()
+        (output / "notes.txt").write_text("keep unrelated files")
+
+        def replace(command, **kwargs):
+            if "-m" not in command:
+                self.assertFalse((output / "metrics.csv").exists())
+                self.assertFalse((output / "summary.csv").exists())
+            return self.fake_subprocess(command, **kwargs)
+
+        with patch.object(batch.subprocess, "run", side_effect=replace) as run:
+            self.run_cli("--ratios", "70:30", "--runs", "1", "--num-samples", "8")
+        self.assertEqual(run.call_count, 2)
+        plan = json.loads((output / "experiment.json").read_text())
+        self.assertEqual(plan["config"]["evaluation"]["num_samples"], 8)
+        self.assertEqual(len(plan["jobs"]), 1)
+        self.assertEqual(len(list(output.glob("*/repeat_*_seed_*"))), 1)
+        self.assertFalse(marker.exists())
+        self.assertEqual((output / "notes.txt").read_text(), "keep unrelated files")
+        with (output / "metrics.csv").open() as handle:
+            self.assertEqual(len(list(csv.DictReader(handle))), 1)
 
     def test_dry_run_validates_all_splits_without_writes_or_subprocesses(self):
         with patch.object(batch.subprocess, "run") as run:
@@ -119,6 +149,13 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertEqual(batch.parse_ratio("5:95"), [.05, 0, .95])
         self.assertEqual(batch.parse_ratio("70:10:20"), [.7, .1, .2])
+        output.mkdir(parents=True)
+        sentinel = output / "experiment.json"
+        sentinel.write_text("existing results")
+        with patch.object(batch.subprocess, "run") as run:
+            self.run_cli("--dry-run", "--ratios", "70:30")
+        run.assert_not_called()
+        self.assertEqual(sentinel.read_text(), "existing results")
 
     def test_incomplete_preparation_is_rejected_before_any_training(self):
         (self.directories[-1] / "drfp/test.pt").unlink()
@@ -127,7 +164,7 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
         run.assert_not_called()
         self.assertFalse((self.root / "outputs").exists())
 
-    def test_interrupted_evaluation_resumes_without_retraining(self):
+    def test_resume_flag_restarts_interrupted_evaluation_with_fresh_training(self):
         calls = []
         def fail_evaluation(command, **kwargs):
             calls.append(command)
@@ -142,10 +179,10 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
             self.run_cli("--ratios", "70:30", "--aggregate-only")
         with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess) as run:
             self.run_cli("--ratios", "70:30", "--resume")
-        self.assertEqual(run.call_count, 9)
-        self.assertIn("-m", run.call_args_list[0].args[0])
+        self.assertEqual(run.call_count, 10)
+        self.assertNotIn("-m", run.call_args_list[0].args[0])
 
-    def test_interrupted_training_resumes_matching_last_checkpoint(self):
+    def test_resume_flag_restarts_interrupted_training_without_old_checkpoint(self):
         def fail_training(command, **kwargs):
             self.fake_subprocess(command, **kwargs)
             raise subprocess.CalledProcessError(1, command)
@@ -155,8 +192,9 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
         with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess) as run:
             self.run_cli("--ratios", "50:50", "--resume")
         command = run.call_args_list[0].args[0]
-        self.assertIn("--resume", command)
-        self.assertEqual(Path(command[command.index("--resume") + 1]).name, "last-ndp.ckpt")
+        self.assertEqual(run.call_count, 10)
+        self.assertNotIn("--resume", command)
+        self.assertEqual(Path(command[command.index("--config") + 1]).name, "input.yaml")
 
     def test_changed_evaluation_provenance_is_not_aggregated(self):
         with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess):

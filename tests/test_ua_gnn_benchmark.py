@@ -12,11 +12,11 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-from src.benchmark.ua_gnn import (
+from benchmark.models.ua_gnn.yield_prediction import (
     ARCHITECTURE, build_network, graph_bank, load_graph_cache, reaction_molecules,
 )
-from src.benchmark.util import (
-    YieldData, fit_predictor, generate_random_splits, make_predictor, read_index_splits,
+from benchmark.util import (
+    YieldData, fit_predictor, generate_random_splits, load_index_data, make_predictor, read_index_splits,
     read_json, resolve_runs, sha256, write_json,
 )
 from src.util.artifacts import ROOT
@@ -118,7 +118,7 @@ class UAGNNBenchmarkTests(unittest.TestCase):
         import torch
 
         # Upstream is an unchanged standalone script using a bare util import.
-        spec = importlib.util.spec_from_file_location("ua_gnn_upstream_reference", ROOT / "models/ua_gnn/source/model.py")
+        spec = importlib.util.spec_from_file_location("ua_gnn_upstream_reference", ROOT / "benchmark/models/ua_gnn/source/model.py")
         upstream = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {"util": SimpleNamespace(MC_dropout=lambda model: None)}):
             spec.loader.exec_module(upstream)
@@ -152,7 +152,7 @@ class UAGNNBenchmarkTests(unittest.TestCase):
             torch.testing.assert_close(parameter.grad, expected_params[name].grad, rtol=1e-5, atol=1e-8, msg=name)
 
     def test_shared_cli_uses_ua_gnn_recipe_and_expands_all_five_repetitions(self):
-        from src.benchmark.yield_prediction import main
+        from benchmark.yield_prediction_benchmark import main
 
         path = generate_random_splits(self.root, {"path": "source.csv"}, 100,
                                       train_percentages=(70,), repeats=5, dataset="toy")[0]
@@ -166,27 +166,30 @@ class UAGNNBenchmarkTests(unittest.TestCase):
             return {"model": "ua_gnn", "run": run["name"], "ratio": "70_30", "split": "test",
                     "r2": .9, "mae": 3., "rmse": 4.}
         with patch.dict(sys.modules, {"torch": torch, "pandas": SimpleNamespace(DataFrame=lambda rows: frame)}), \
-             patch("src.benchmark.yield_prediction.evaluate_run", side_effect=score) as evaluator, \
-             patch("src.benchmark.yield_prediction.summarize_metrics", return_value=[{"n_runs": 5}]), \
+             patch("benchmark.yield_prediction_benchmark.evaluate_run", side_effect=score) as evaluator, \
+             patch("benchmark.yield_prediction_benchmark.summarize_metrics", return_value=[{"n_runs": 5}]), \
              patch("importlib.metadata.version", return_value="test"), redirect_stdout(StringIO()):
             main(["--model", "ua_gnn", "--checkpoint", str(self.root), "--split-json", str(path),
                   "--cpu", "--output-dir", str(self.root / "results")])
         self.assertEqual(evaluator.call_count, 5)
         self.assertEqual(len(read_json(self.root / "results/metrics.json")["runs"]), 5)
 
-    def test_prepared_bh_indices_and_identities_match_yieldbert(self):
-        ua_root = ROOT / "models/ua_gnn/data/Buchwald-Hartwig"
-        if not (ua_root / "split_70_30_random_5.json").is_file():
-            self.skipTest("Run python -m src.benchmark.ua_gnn prepare for the BH integration check")
-        for path in ua_root.glob("split_*_random_5.json"):
-            ua = read_index_splits(path)
-            bert = read_index_splits(ROOT / "models/yieldbert/data/Buchwald-Hartwig" / path.name)
-            self.assertEqual(len(ua), 5)
-            for a, b in zip(ua, bert):
-                self.assertEqual(a["identity"], b["identity"])
-                self.assertEqual(a["row_indices"], b["row_indices"])
-        self.assertEqual(len(resolve_runs(split_json=list(ua_root.glob("split_*_random_5.json")),
-                                          model="ua_gnn", checkpoint=ROOT / "models/ua_gnn")), 30)
+    def test_prepared_bh_feature_catalog_covers_the_shared_dataset(self):
+        data = ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman"
+        if not (data / "split_70_30_random_5.json").is_file():
+            self.skipTest("Run python -m benchmark.models.ua_gnn.yield_prediction prepare first")
+        _, stages = load_index_data(data / "split_70_30_random_5.json", run_name="70_30_Random1")
+        model_root = ROOT / "benchmark/models/ua_gnn"
+        config = read_json(model_root / "config.json")
+        cache = model_root / config["graph_cache"]
+        self.assertEqual(sha256(cache), config["graph_cache_sha256"])
+        catalog = load_graph_cache(cache)
+        for stage in ("train", "test"):
+            for text in stages[stage].reactions:
+                reactants, products = reaction_molecules(text)
+                self.assertTrue(set(reactants + products) <= set(catalog))
+        self.assertEqual(len(resolve_runs(split_json=list(data.glob("split_*_random_5.json")),
+                                         model="ua_gnn", checkpoint=model_root)), 30)
 
 
 if __name__ == "__main__":

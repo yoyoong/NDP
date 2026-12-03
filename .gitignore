@@ -29,11 +29,13 @@ data/**/.*.tmp
 # model
 *.pt
 *.ckpt
-/models/**/checkpoints/
-/models/**/pretrained/
-/models/**/data/
-/models/**/tokenizer/
-/models/**/*.download
+/benchmark/models/**/checkpoints/
+/benchmark/models/**/pretrained/
+/benchmark/models/**/tokenizer/
+/benchmark/**/*.download
+/benchmark/data/**
+!/benchmark/data/**/
+!/benchmark/data/**/bh_smiles_reference.json
 
 # IntelliJ IDEA
 .idea/

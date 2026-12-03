@@ -10,15 +10,8 @@ src/
   general_yield_prediction.py     随机划分的普通产率预测评估
   fewshot_yield_prediction.py     任务划分的少样本产率预测评估
   reaction_condition_recommendation.py  联合扩散的离线反应条件推荐评估
-  scripts/random_yield_prediction.py    多比例随机划分的独立训练、评估及统计
+  scripts/run_yield_prediction.py    多比例随机划分的独立训练、评估及统计
   recommend.py                   条件生成与推荐入口
-  benchmark/
-    util.py                      通用数据、资源下载、模型分发和结果汇总
-    yieldbert.py                 YieldBERT 资源准备及预测适配
-    ua_gnn.py                    UA-GNN 资源准备、训练及 MC dropout 预测
-    t5chem.py                    T5Chem 资源准备、预训练微调及产率预测
-    reamvp.py                    ReaMVP 完整双分支预训练微调及产率预测
-    yield_prediction.py          统一产率 benchmark 任务入口
   features/                      RXNFP、DRFP、Morgan 和特征缓存
   models/                        模型、注意力、扩散及 Context 微调
   data/
@@ -31,6 +24,19 @@ src/
     reporting.py                 重复预测汇总和评估图片
   util/                          配置读写、随机种子、路径、文件命名和 CUDA 启动配置
   workflow.py                    配置/数据/模型加载、训练 epoch、验证和采样评估
+benchmark/
+  util.py                        通用数据、资源下载、模型分发和结果汇总
+  yield_prediction_benchmark.py   统一产率 benchmark 任务入口
+  models/<model>/
+    yield_prediction.py          各外部模型的资源准备、训练及产率预测适配
+    source/                      官方必要源码和许可证
+    pretrained/                  预训练权重（如适用）
+    checkpoints/                 各划分训练权重
+  data/Buchwald-Hartwig_Ahneman/
+    Dreher_and_Doyle_input_data.xlsx  所有模型共用的工作簿
+    bh_smiles_reference.json     所有模型共用的反应参考
+    split_*_random_5.json         六个比例各 5 次的公共划分索引
+    <model>/                     模型专用预处理数据、图或构象缓存
 ```
 
 原 runtime.py、training.py、evaluation.py 和 workflow.py 的公共流程已合并至 `src/workflow.py`；它同时服务训练和推理。根目录保留训练入口，评估入口按任务放在 `src/`，指标与绘图实现在 `src/metrics`。公共流程不导入命令行脚本，训练验证与独立评估共享采样协议及重复预测汇总。
@@ -39,95 +45,95 @@ src/
 
 项目使用 Python 命名空间包，不创建 `__init__.py` 或 `__main__.py`；导入直接指向具体模块，例如 `src.data.dataset`、`src.models.model`。CUDA 启动设置先于 PyTorch 导入执行，后续目录约定记录在 `AGENTS.md`。
 
-其他模型的必要代码、权重及数据保存在根目录 `models/<model>/`。YieldBERT BH 使用 70/30、50/50、30/70、20/80、10/90、5/95 六种比例，每种 5 次随机划分。准备及 benchmark 命令如下（使用 `test` conda 环境；`--gpu` 可换为 `--cpu`）：
+其他模型的代码和权重保存在 `benchmark/models/<model>/`，数据统一保存在 `benchmark/data/<反应类型>_<来源作者>/`。目前所有模型共用 `Buchwald-Hartwig_Ahneman` 的工作簿、反应参考与划分索引；模型专用缓存放在该数据集目录的模型子目录中。后续数据集沿用同一命名格式，例如 `Suzuki-Miyaura_Perera`。YieldBERT BH 使用 70/30、50/50、30/70、20/80、10/90、5/95 六种比例，每种 5 次随机划分。准备及 benchmark 命令如下（使用 `test` conda 环境；`--gpu` 可换为 `--cpu`）：
 
 ```bash
-python -m src.benchmark.yieldbert prepare
-python -m src.benchmark.yield_prediction --model yieldbert --mode train-eval \
-  --checkpoint models/yieldbert/pretrained/bert_pretrained \
-  --split-json models/yieldbert/data/Buchwald-Hartwig/split_*_random_5.json \
+python -m benchmark.models.yieldbert.yield_prediction prepare
+python -m benchmark.yield_prediction_benchmark --model yieldbert --mode train-eval \
+  --checkpoint benchmark/models/yieldbert/pretrained/bert_pretrained \
+  --split-json benchmark/data/Buchwald-Hartwig_Ahneman/split_*_random_5.json \
   --epochs 10 --train-batch-size 16 --batch-size 32 --gpu 6 \
   --output-dir outputs/benchmark/yield_prediction/yieldbert/random_splits
 ```
 
-Benchmark 按 `util.py`、`<model>.py`、`<task_name>.py` 组织：一个模型的资源准备、训练和预测适配集中在一个文件，任务入口通过统一的 `train_predictor(...)` / `create_predictor(...)` 接口调用模型。新增模型只需实现对应模块并在 `util.MODEL_MODULES` 注册。
+Benchmark 的通用逻辑保留在 `benchmark/util.py`，统一任务入口为 `benchmark/yield_prediction_benchmark.py`。每个模型的资源准备、训练和预测适配集中在 `benchmark/models/<model>/yield_prediction.py`，任务入口通过统一的 `train_predictor(...)` / `create_predictor(...)` 接口调用模型。新增模型只需实现对应模块并在 `util.MODEL_MODULES` 注册。
 
 UA-GNN 使用同一任务入口和相同的 BH 随机划分索引，从头训练，每次默认 500 轮、训练批大小 128，预测取 30 次 MC dropout 的均值。官方图特征已固定保存，运行无需额外安装 DGL。资源准备及全部 30 次划分的命令：
 
 ```bash
-python -m src.benchmark.ua_gnn prepare
-python -m src.benchmark.yield_prediction --model ua_gnn --mode train-eval \
-  --checkpoint models/ua_gnn \
-  --split-json models/ua_gnn/data/Buchwald-Hartwig/split_*_random_5.json \
+python -m benchmark.models.ua_gnn.yield_prediction prepare
+python -m benchmark.yield_prediction_benchmark --model ua_gnn --mode train-eval \
+  --checkpoint benchmark/models/ua_gnn \
+  --split-json benchmark/data/Buchwald-Hartwig_Ahneman/split_*_random_5.json \
   --gpu 6 \
-  --checkpoint-dir models/ua_gnn/checkpoints/random_splits \
+  --checkpoint-dir benchmark/models/ua_gnn/checkpoints/random_splits \
   --output-dir outputs/benchmark/yield_prediction/ua_gnn/random_splits
 ```
 
-单比例可将通配符改为 `split_70_30_random_5.json`。`--checkpoint models/ua_gnn` 指向初始化配置和图特征目录，无需预训练权重。训练后可使用 `--mode evaluate --checkpoint 'models/ua_gnn/checkpoints/random_splits/{run}'` 重新评估。详见 [UA-GNN 说明](models/ua_gnn/README.md)。
+单比例可将通配符改为 `split_70_30_random_5.json`。`--checkpoint benchmark/models/ua_gnn` 指向初始化配置和图特征目录，无需预训练权重。训练后可使用 `--mode evaluate --checkpoint 'benchmark/models/ua_gnn/checkpoints/random_splits/{run}'` 重新评估。详见 [UA-GNN 说明](benchmark/models/ua_gnn/README.md)。
 
 T5Chem 使用官方 PubChem 预训练权重，默认独立微调 100 轮、训练批大小 32；采用 `Yield:` 前缀、字符级分词和论文时期的 soft-label KL 回归头。BH 输入使用官方反应物/试剂表示，划分索引与其他模型相同：
 
 ```bash
-python -m src.benchmark.t5chem prepare
-python -m src.benchmark.yield_prediction --model t5chem --mode train-eval \
-  --checkpoint models/t5chem/pretrained/simple \
-  --split-json models/t5chem/data/Buchwald-Hartwig/split_*_random_5.json \
+python -m benchmark.models.t5chem.yield_prediction prepare
+python -m benchmark.yield_prediction_benchmark --model t5chem --mode train-eval \
+  --checkpoint benchmark/models/t5chem/pretrained/simple \
+  --split-json benchmark/data/Buchwald-Hartwig_Ahneman/split_*_random_5.json \
   --gpu 6 \
-  --checkpoint-dir models/t5chem/checkpoints/random_splits \
+  --checkpoint-dir benchmark/models/t5chem/checkpoints/random_splits \
   --output-dir outputs/benchmark/yield_prediction/t5chem/random_splits
 ```
 
-支持相同的 `--runs`、`--epochs`、`--learning-rate`、`--mode evaluate` 参数和指标输出。无需安装旧 torchtext；预训练权重、原始数据和输入映射均保存在 `models/t5chem/`。详见 [T5Chem 说明](models/t5chem/README.md)。
+支持相同的 `--runs`、`--epochs`、`--learning-rate`、`--mode evaluate` 参数和指标输出。无需安装旧 torchtext；预训练权重保存在 `benchmark/models/t5chem/`，原始数据与输入映射保存在共享的 `benchmark/data/Buchwald-Hartwig_Ahneman/`。详见 [T5Chem 说明](benchmark/models/t5chem/README.md)。
 
 ReaMVP 使用官方二阶段预训练的完整 `rnn_geo` 模型及回归头，保留官方 BH 三维构象；
 同样使用六个比例各五次的索引划分。默认微调 50 轮、批大小 128、学习率 1e-3，
 统一入口输出相同指标，运行无需 DGL 或 ASE：
 
 ```bash
-python -m src.benchmark.reamvp prepare
-python -m src.benchmark.yield_prediction --model reamvp --mode train-eval \
-  --checkpoint models/reamvp/pretrained/rnn_geo \
-  --split-json models/reamvp/data/Buchwald-Hartwig/split_*_random_5.json \
+python -m benchmark.models.reamvp.yield_prediction prepare
+python -m benchmark.yield_prediction_benchmark --model reamvp --mode train-eval \
+  --checkpoint benchmark/models/reamvp/pretrained/rnn_geo \
+  --split-json benchmark/data/Buchwald-Hartwig_Ahneman/split_*_random_5.json \
   --gpu 0 \
-  --checkpoint-dir models/reamvp/checkpoints/random_splits \
+  --checkpoint-dir benchmark/models/reamvp/checkpoints/random_splits \
   --output-dir outputs/benchmark/yield_prediction/reamvp/random_splits
 ```
 
-训练协议、官方权重结构与论文 GRU 描述的差异、重评估命令见 [ReaMVP 说明](models/reamvp/README.md)。
+训练协议、官方权重结构与论文 GRU 描述的差异、重评估命令见 [ReaMVP 说明](benchmark/models/reamvp/README.md)。
 
 HiCLR 使用官方预训练 Transformer 骨干，采用已确认的全参数微调方案，将反应条件合并到
 SMILES 输入。此版本与论文 condition-adapter 产率版本有区别；默认 200 轮、batch size 32，
 MLP / 骨干学习率分别为 1e-3 / 1e-4。六个比例的 30 次划分与其他模型一致：
 
 ```bash
-python -m src.benchmark.hiclr prepare
-python -m src.benchmark.yield_prediction --model hiclr --mode train-eval \
-  --checkpoint models/hiclr/pretrained/hiclr \
-  --split-json models/hiclr/data/Buchwald-Hartwig/split_*_random_5.json \
+python -m benchmark.models.hiclr.yield_prediction prepare
+python -m benchmark.yield_prediction_benchmark --model hiclr --mode train-eval \
+  --checkpoint benchmark/models/hiclr/pretrained/hiclr \
+  --split-json benchmark/data/Buchwald-Hartwig_Ahneman/split_*_random_5.json \
   --gpu 0 \
-  --checkpoint-dir models/hiclr/checkpoints/random_splits \
+  --checkpoint-dir benchmark/models/hiclr/checkpoints/random_splits \
   --output-dir outputs/benchmark/yield_prediction/hiclr/random_splits
 ```
 
-输入对齐、固定训练参数、版本区别和重评估命令见 [HiCLR 说明](models/hiclr/README.md)。
+输入对齐、固定训练参数、版本区别和重评估命令见 [HiCLR 说明](benchmark/models/hiclr/README.md)。
 
 AlignReact 使用官方原子对齐图网络及 masking 预训练条件 GIN，各新划分独立训练。
 默认 200 轮、batch size 128、Adam 学习率 5e-4；BH 原子映射使用官方规则，无需 RXNMapper：
 
 ```bash
-python -m src.benchmark.alignreact prepare
-python -m src.benchmark.yield_prediction --model alignreact --mode train-eval \
-  --checkpoint models/alignreact/pretrained/condition_gin \
-  --split-json models/alignreact/data/Buchwald-Hartwig/split_*_random_5.json \
+python -m benchmark.models.alignreact.yield_prediction prepare
+python -m benchmark.yield_prediction_benchmark --model alignreact --mode train-eval \
+  --checkpoint benchmark/models/alignreact/pretrained/condition_gin \
+  --split-json benchmark/data/Buchwald-Hartwig_Ahneman/split_*_random_5.json \
   --gpu 0 \
-  --checkpoint-dir models/alignreact/checkpoints/random_splits \
+  --checkpoint-dir benchmark/models/alignreact/checkpoints/random_splits \
   --output-dir outputs/benchmark/yield_prediction/alignreact/random_splits
 ```
 
-权重来源、图输入、训练协议和重评估命令见 [AlignReact 说明](models/alignreact/README.md)。
+权重来源、图输入、训练协议和重评估命令见 [AlignReact 说明](benchmark/models/alignreact/README.md)。
 
-统一入口直接读取 `--split-json`，每种比例一个 JSON，例如 `models/yieldbert/data/Buchwald-Hartwig/split_70_30_random_5.json` 包含 5 次 70/30 随机划分，六个文件共 30 次。JSON 共享记录原始数据来源和比例，`splits` 列表保存各次划分的零基索引、随机种子及校验值，所有模型使用同一格式。输入一个文件即可执行其中全部 5 次，支持多个文件和 `--runs` 筛选。对于 YieldBERT，每个划分从官方 MLM 预训练 BERT 独立微调 10 轮，再评估测试集，不使用测试集选择模型。权重保存在 `models/yieldbert/checkpoints/random_splits/<run>/`；`--mode evaluate` 可重新评估匹配该划分的已训练权重。六种比例分别汇总 5 次 R2/MAE/RMSE 的均值与标准差；MAE/RMSE 单位为百分点。详见 [YieldBERT 说明](models/yieldbert/README.md)。
+统一入口直接读取 `--split-json`，每种比例一个 JSON，例如 `benchmark/data/Buchwald-Hartwig_Ahneman/split_70_30_random_5.json` 包含 5 次 70/30 随机划分，六个文件共 30 次。JSON 共享记录原始数据来源和比例，`splits` 列表保存各次划分的零基索引、随机种子及校验值，所有模型使用同一格式。输入一个文件即可执行其中全部 5 次，支持多个文件和 `--runs` 筛选。对于 YieldBERT，每个划分从官方 MLM 预训练 BERT 独立微调 10 轮，再评估测试集，不使用测试集选择模型。权重保存在 `benchmark/models/yieldbert/checkpoints/random_splits/<run>/`；`--mode evaluate` 可重新评估匹配该划分的已训练权重。六种比例分别汇总 5 次 R2/MAE/RMSE 的均值与标准差；MAE/RMSE 单位为百分点。详见 [YieldBERT 说明](benchmark/models/yieldbert/README.md)。
 
 推荐入口支持 `python src/recommend.py` 和 `python -m src.recommend` 两种方式。数据准备入口为 `python -m src.data.prepare_data --config configs/data.yaml`，也支持直接运行 `python src/data/prepare_data.py`；`python -m src.data.dataset` 转发到同一准备流程。数据文件使用下文的统一目录规则。下文提及的旧诊断工具和 `docs/` 补充文档未包含在当前目录中。
 
@@ -427,22 +433,23 @@ data_summary.json 会记录 validation_source、validation_sampling_unit、实�
 先使用 `configs/data.yaml` 准备数据，再运行批量脚本。默认数据集和特征来自训练模板的 `data.data_dir` 和 `data.representation`，比例列表与首个划分种子来自数据准备配置。当前默认是 Ahneman、Role-aware Morgan，70/30、50/50、30/70、20/80、10/90、5/95 六种比例，每种使用 seed 42–46 对应的 5 份独立划分，共训练 30 个模型。
 
 ```bash
-python -m src.scripts.random_yield_prediction --gpu 2 --dry-run
-python -m src.scripts.random_yield_prediction --gpu 2
+python -m src.scripts.run_yield_prediction --gpu 2 --dry-run
+python -m src.scripts.run_yield_prediction --gpu 2
 
-# 选择数据集、特征或部分比例；也支持直接运行 python src/scripts/random_yield_prediction.py
-python -m src.scripts.random_yield_prediction \
+# 选择数据集、特征或部分比例；也支持直接运行 python src/scripts/run_yield_prediction.py
+python -m src.scripts.run_yield_prediction \
   --dataset buchwald_hartwig_neves --representation drfp \
   --ratios 70:30 50:50 5:95 --gpu 2
 
-# 使用原来的参数继续中断实验，或仅重新计算完整实验的汇总表
-python -m src.scripts.random_yield_prediction --gpu 2 --resume
-python -m src.scripts.random_yield_prediction --aggregate-only
+# 仅重新计算完整实验的汇总表，不重新训练
+python -m src.scripts.run_yield_prediction --aggregate-only
 ```
 
 脚本按 `split.json` 中的种子选择划分，运行前检查全部划分及所选特征是否准备齐全；不会在训练时生成新划分。每次训练、验证采样和评估均使用对应划分的种子，模型独立初始化；根据验证集选择 best 检查点，再用该次保存的配置调用 `src.general_yield_prediction` 评估 test。`--runs` 默认 5，区别于 `--evaluation-repeats`（同一个模型的扩散采样重复次数）。训练轮数和采样预算沿用配置，可用 `--max-epochs`、`--num-samples`、`--sampling-steps` 覆盖；`--start-seed` 指定已准备划分中的首个种子。
 
-默认输出为 `outputs/ndp_random_splits/<dataset>/<representation>/`，可用 `--output-dir` 修改。每种比例、每次运行分别保存配置、检查点和评估图表；根目录 `metrics.csv` 保存各次 R²/MAE/RMSE，`summary.csv` 保存按比例等权计算的 `r2_mean/std`、`mae_mean/std`、`rmse_mean/std`。标准差使用总体标准差（`ddof=0`），MAE/RMSE 与普通产率评估一致，单位为 0–1 产率；换算为百分点时，均值和标准差都乘 100。运行过程中逐次更新统计，`n_runs`、`expected_runs` 和 `complete` 标明是否完成 5 次；完成后每组为 `n_runs=5`。更改实验设置时使用新的输出目录，`--resume` 只接受与原实验相同的配置。
+默认输出为 `outputs/ndp_random_splits/<dataset>/<representation>/`，可用 `--output-dir` 修改。每种比例、每次运行分别保存配置、检查点和评估图表；根目录 `metrics.csv` 保存各次 R²/MAE/RMSE，`summary.csv` 保存按比例等权计算的 `r2_mean/std`、`mae_mean/std`、`rmse_mean/std`。标准差使用总体标准差（`ddof=0`），MAE/RMSE 与普通产率评估一致，单位为 0–1 产率；换算为百分点时，均值和标准差都乘 100。运行过程中逐次更新统计，`n_runs`、`expected_runs` 和 `complete` 标明是否完成 5 次；完成后每组为 `n_runs=5`。
+
+每次普通运行都清理该输出目录内脚本生成的旧运行目录、检查点、评估结果和汇总表，然后按当前配置从头训练全部任务，直接覆盖实验记录；不会检查新旧配置是否一致，也不会跳过已完成任务或自动续训。改变比例或运行次数时，旧任务的结果也会清理。`--resume` 仅作为兼容参数保留，行为同样是覆盖重跑。`--dry-run` 不修改已有结果，`--aggregate-only` 只读取完整任务并重新计算汇总。
 
 ## Perera/substrate 消融实验
 

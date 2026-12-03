@@ -11,10 +11,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-from src.benchmark.t5chem import (
+from benchmark.models.t5chem.yield_prediction import (
     _components, _encode, _load_model, build_input_reference, format_bh_input,
 )
-from src.benchmark.util import (
+from benchmark.util import (
     YieldData, build_official_reactions, fit_predictor, generate_random_splits, make_predictor,
     read_index_splits, read_json, resolve_runs, sha256, write_json,
 )
@@ -152,7 +152,7 @@ class T5ChemBenchmarkTests(unittest.TestCase):
             format_bh_input("Cl.N.O.P.O.C>>CN", self.reference)
 
     def test_shared_cli_uses_t5chem_recipe_and_runs_all_five_repetitions(self):
-        from src.benchmark.yield_prediction import main
+        from benchmark.yield_prediction_benchmark import main
 
         path = generate_random_splits(self.root, {"path": "source.csv"}, 100,
                                       train_percentages=(70,), repeats=5, dataset="toy")[0]
@@ -166,31 +166,27 @@ class T5ChemBenchmarkTests(unittest.TestCase):
             return {"model": "t5chem", "run": run["name"], "ratio": "70_30", "split": "test",
                     "r2": .9, "mae": 3., "rmse": 4.}
         with patch.dict(sys.modules, {"torch": torch, "pandas": SimpleNamespace(DataFrame=lambda rows: frame)}), \
-             patch("src.benchmark.yield_prediction.evaluate_run", side_effect=score) as evaluator, \
-             patch("src.benchmark.yield_prediction.summarize_metrics", return_value=[{"n_runs": 5}]), \
+             patch("benchmark.yield_prediction_benchmark.evaluate_run", side_effect=score) as evaluator, \
+             patch("benchmark.yield_prediction_benchmark.summarize_metrics", return_value=[{"n_runs": 5}]), \
              patch("importlib.metadata.version", return_value="test"), redirect_stdout(StringIO()):
             main(["--model", "t5chem", "--checkpoint", str(self.root), "--split-json", str(path),
                   "--cpu", "--output-dir", str(self.root / "results")])
         self.assertEqual(evaluator.call_count, 5)
 
     def test_prepared_bh_inputs_and_split_identities_match_the_sources(self):
-        data_dir = ROOT / "models/t5chem/data/Buchwald-Hartwig"
+        data_dir = ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman"
         if not (data_dir / "split_70_30_random_5.json").is_file():
-            self.skipTest("Run python -m src.benchmark.t5chem prepare for the BH integration check")
+            self.skipTest("Run python -m benchmark.models.t5chem.yield_prediction prepare for the BH integration check")
         frame = pd.read_excel(data_dir / "Dreher_and_Doyle_input_data.xlsx", sheet_name="FullCV_01")
-        chemistry = read_json(ROOT / "models/t5chem/source/bh_smiles_reference.json")
-        reference = read_json(ROOT / "models/t5chem/source/bh_input_reference.json")
-        expected = [line.rsplit(" ", 1)[0] for line in (data_dir / "official_reactions.txt").read_text().splitlines()]
+        chemistry = read_json(ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman/bh_smiles_reference.json")
+        reference = read_json(ROOT / "benchmark/data/Buchwald-Hartwig_Ahneman/t5chem/bh_input_reference.json")
+        expected = [line.rsplit(" ", 1)[0] for line in (data_dir / "t5chem/official_reactions.txt").read_text().splitlines()]
         raw = build_official_reactions(frame, chemistry)
         self.assertEqual([format_bh_input(text, reference) for text in raw], expected)
         paths = list(data_dir.glob("split_*_random_5.json"))
         for path in paths:
             current = read_index_splits(path)
-            bert = read_index_splits(ROOT / "models/yieldbert/data/Buchwald-Hartwig" / path.name)
             self.assertEqual(len(current), 5)
-            for a, b in zip(current, bert):
-                self.assertEqual(a["identity"], b["identity"])
-                self.assertEqual(a["row_indices"], b["row_indices"])
         self.assertEqual(len(resolve_runs(split_json=paths, model="t5chem", checkpoint=self.root)), 30)
 
 
