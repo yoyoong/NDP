@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.data.splits import STAGES, read_split_manifest
+from src.data.splits import artifact_stages, read_split_manifest
 
 
 def save_prepared_metadata(config, frame, resolved, continuous):
@@ -31,7 +31,7 @@ def save_prepared_metadata(config, frame, resolved, continuous):
         "resolved_columns": resolved, "continuous_columns": continuous,
         "frame_attrs": deepcopy(frame.attrs),
         "csv_sha256": {stage: hashlib.sha256((directory / f"{stage}.csv").read_bytes()).hexdigest()
-                       for stage in STAGES},
+                       for stage in artifact_stages(config)},
     }
     with (directory / ".prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -44,7 +44,7 @@ def save_prepared_metadata(config, frame, resolved, continuous):
 
 
 def load_prepared_data(config):
-    from src.data.dataset import MISSING_CATEGORY, SplitAssignment, resolve_split_ratios
+    from src.data.dataset import MISSING_CATEGORY, SplitAssignment, resolve_split_ratios, validate_split_rows
     from src.features.extract_features import load_feature_caches
 
     directory = Path(config["data"]["data_dir"])
@@ -53,21 +53,10 @@ def load_prepared_data(config):
     metadata = prepared["row_metadata"]
     frame = pd.DataFrame(metadata["data"], columns=metadata["columns"])
     indices = manifest["row_indices"]
-    if set(indices) != set(STAGES) or any(
-        not isinstance(rows, list) or not rows or len(set(rows)) != len(rows)
-        or any(type(i) is not int or not 0 <= i < len(frame) for i in rows)
-        for rows in indices.values()
-    ):
-        raise ValueError(f"Invalid prepared row indices: {directory}")
-    groups = {name: set(rows) for name, rows in indices.items()}
+    validate_split_rows(config, indices, len(frame))
     requested, effective = resolve_split_ratios(config)
-    fallback = not config["data"].get("predefined_split") and requested[1] == 0
-    if (set.union(*groups.values()) != set(range(len(frame)))
-            or groups["train"] & groups["test"] or groups["val"] & groups["test"]
-            or (not groups["val"] <= groups["train"] if fallback else bool(groups["train"] & groups["val"]))):
-        raise ValueError(f"Prepared rows violate train/val/test isolation: {directory}")
     stages = {}
-    for stage in STAGES:
+    for stage in artifact_stages(config):
         path = directory / f"{stage}.csv"
         if not path.is_file():
             raise FileNotFoundError(f"Missing {path}; run python -m src.data.prepare_data --config configs/data.yaml")
@@ -95,7 +84,7 @@ def load_prepared_data(config):
         raise ValueError(f"Prepared yields must be finite and within [0, 1]: {directory}")
     frame.attrs.update(prepared.get("frame_attrs", {}))
     if config["data"].get("predefined_split"):
-        requested = effective = [len(indices[stage]) / len(frame) for stage in STAGES]
+        requested = effective = [len(indices[stage]) / len(frame) for stage in ("train", "val", "test")]
     assignment = SplitAssignment(indices,
         {name: sorted(frame.iloc[rows].task_id.unique()) for name, rows in indices.items()}, requested, effective)
     embeddings, _, reactions = load_feature_caches(config, frame, assignment, return_reactions=True)

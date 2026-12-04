@@ -137,9 +137,11 @@ def load_feature_caches(config, frame, assignment, *, payload=None, return_react
     """Validate stage membership and align cached vectors with model rows."""
     keys = frame["__feature_row_key"].tolist()
     if payload is None:
+        from src.data.splits import artifact_stages
         lookup, embeddings = {}, {}
         reactions = [None] * len(frame)
-        for name, indices in assignment.row_indices.items():
+        for name in artifact_stages(config):
+            indices = assignment.row_indices[name]
             bank = _load_bank(config, name)
             if (bank.get("split_metadata") != _split_metadata(config, assignment)
                     or bank.get("row_indices") != indices
@@ -387,7 +389,8 @@ def prepare_features(config, *, frame=None, assignment=None, overwrite=False,
             embeddings.update({key: values[i].detach().cpu().float().clone() for i, key in enumerate(missing)})
         if shared_cache is not None:
             shared.update(embeddings)
-        for name, indices in assignment.row_indices.items():
+        for name in paths:
+            indices = assignment.row_indices[name]
             keys = [row_keys[index] for index in indices]
             feature_ids = [ids[index] for index in indices]
             stage_ids = set(feature_ids)

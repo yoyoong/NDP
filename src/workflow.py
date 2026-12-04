@@ -23,7 +23,7 @@ from .models.model import NeuralDiffusionProcess
 from .models.adaptation import finetune_options
 from .metrics.regression import regression_metrics
 from .metrics.reporting import METRICS, CONTEXT_COLUMNS, aggregate_task_predictions
-from .util.artifacts import ROOT, local_path, versioned_name
+from .util.artifacts import ROOT, local_path, validate_experiment_name, versioned_name
 from .util.utils import lightning_imports, load_config, save_config
 
 
@@ -82,10 +82,10 @@ def configuration(path,mode=None,*,for_training=False,data_dir=None,representati
                              "unknown reaction conditions must not enter the fixed fingerprint")
         if for_training and config["data"]["split_method"]=="random":
             raise ValueError("Joint training requires data.data_dir to select a prepared "
-                             "substrate, catalyst, or other task split")
+                             "OOD split by reactants, catalyst, or another field")
         unsupported=set(config["data"]["categorical_conditions"])-{"ligand","base","solvent","additive","reagent","catalyst"}
         if unsupported:
-            raise ValueError(f"Joint condition generation keeps substrates fixed; remove substrate targets {sorted(unsupported)} or use a substrate split")
+            raise ValueError(f"Joint condition generation keeps substrates fixed; remove substrate targets {sorted(unsupported)} or use an OOD split with ood_type: reactants")
     for key in ["checkpoint_dir","output_dir"]:
         local_path(config["paths"][key])
     for key in ["split_csvs","embedding_caches"]:
@@ -170,10 +170,43 @@ class RunPaths:
         return self.output / name
 
 
+def _validate_overwrite_split(config, checkpoints, version):
+    """Reuse a named run only when its saved artifacts describe the same split."""
+    from src.data.splits import split_identity
+
+    current_identity = split_identity(config)
+    for name in ("last.ckpt", "best.ckpt", "config.yaml", "best.yaml"):
+        path = checkpoints / versioned_name(name, version)
+        if not path.is_file():
+            continue
+        if path.suffix == ".ckpt":
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            saved_identity = payload.get("split_identity")
+            saved_config = payload.get("config")
+        else:
+            saved_identity = None
+            saved_config = load_config(path)
+        if saved_identity is None and isinstance(saved_config, dict):
+            saved_identity = split_identity(resolve_dataset_config(saved_config))
+        if saved_identity is None:
+            continue
+        if saved_identity != current_identity:
+            raise ValueError(f"Cannot overwrite experiment {version!r}: its saved data split differs from data.data_dir")
+        return
+    raise ValueError(f"Cannot verify the saved data split for experiment {version!r}; use a different experiment name")
+
+
 def run_paths(config, args):
     checkpoints = local_path(args.checkpoint_dir or config["paths"]["checkpoint_dir"])
-    output = local_path(args.output_dir or config["paths"]["output_dir"])
-    version = args.run_name or (config["paths"].get("run_version", "") if args.resume else "")
+    experiment = validate_experiment_name(config["experiment_name"]) if "experiment_name" in config else None
+    if args.run_name is not None:
+        validate_experiment_name(args.run_name)
+    version = args.run_name if args.run_name is not None else experiment
+    if version is None:
+        version = config["paths"].get("run_version", "") if args.resume else ""
+    if experiment is not None and args.resume and "run_version" in config["paths"]:
+        if version != config["paths"]["run_version"]:
+            raise ValueError("experiment_name/--run-name differs from the saved resume run; use its saved config")
     explicit = Path(args.resume) if isinstance(args.resume, str) else None
     if explicit is not None:
         explicit = local_path(explicit)
@@ -181,9 +214,12 @@ def run_paths(config, args):
             raise ValueError("--checkpoint-dir differs from the explicit resume checkpoint directory")
         checkpoints = explicit.parent
         inferred = explicit.stem[5:] if explicit.stem.startswith("last-") else ""
-        version = str(config["paths"].get("run_version", inferred))
-        if args.run_name and args.run_name != version:
-            raise ValueError("--run-name differs from the saved resume version; use its saved config")
+        saved_version = str(config["paths"].get("run_version", inferred))
+        if (args.run_name is not None or experiment is not None) and version != saved_version:
+            raise ValueError("experiment_name/--run-name differs from the resume checkpoint; use its saved config")
+        if inferred != saved_version:
+            raise ValueError("Resume checkpoint filename differs from the saved run name")
+        version = saved_version
     if not isinstance(version, str) or version in {".", ".."} or any(c in version for c in ("/", "\\")):
         raise ValueError("--run-name must be a filename suffix without slashes")
 
@@ -197,19 +233,29 @@ def run_paths(config, args):
             raise FileNotFoundError(f"No last checkpoint to resume: {last}. Use the run's saved config.")
     else:
         if occupied(version):
-            if args.run_name:
-                raise FileExistsError(f"Run {version!r} already exists; choose another --run-name or resume it")
-            index = 1
-            while occupied(f"v{index}"):
-                index += 1
-            version = f"v{index}"
+            if args.run_name is not None or experiment is not None:
+                _validate_overwrite_split(config, checkpoints, version)
+            else:
+                index = 1
+                while occupied(f"v{index}"):
+                    index += 1
+                version = f"v{index}"
         last = checkpoints / versioned_name("last.ckpt", version)
+    if args.output_dir:
+        output = local_path(args.output_dir)
+    elif experiment is not None and (not args.resume or "run_version" not in config["paths"]):
+        output = local_path(Path(config["paths"].get("split_output_dir", config["paths"]["output_dir"])) / version)
+    else:
+        output = local_path(config["paths"]["output_dir"])
     return RunPaths(checkpoints, output, version, last)
 
 
 def save_run_config(config, paths, *, selected=False):
     config["paths"].update(checkpoint_dir=str(paths.checkpoints), output_dir=str(paths.output),
                             run_version=paths.version)
+    if "experiment_name" in config:
+        config["experiment_name"] = paths.version
+        config["paths"]["experiment_dir"] = str(paths.output)
     config["evaluation"]["checkpoint"] = str(paths.weight("best.ckpt"))
     save_config(config, paths.weight("config.yaml"))
     if selected:
@@ -325,7 +371,7 @@ def epoch_batch_count(tasks, *, random_split, task_batch_size, max_target_points
 
 
 def epoch_batches(tasks, *, random_split, task_batch_size, max_target_points):
-    """Visit each row (random split) or task (task split) once, keeping the tail.
+    """Visit each row (random split) or task (OOD split) once, keeping the tail.
 
     Each item is (task, target_indices). None selects a fresh Context/Target
     episode via training_task_loss; row batches always use empty Context.
@@ -533,7 +579,7 @@ def run_yield_prediction(args, *, fewshot):
         percentages = getattr(args, "context_percentages", None)
         percentages = list(map(float, model.validation_context_percentages if percentages is None else percentages))
         if any(p > 0 for p in percentages) and not config["data"].get("use_context", True):
-            raise ValueError("Positive Context levels require a task-split checkpoint trained with Context")
+            raise ValueError("Positive Context levels require an OOD checkpoint trained with Context")
     else:
         percentages = [0.0]
         settings["finetune"] = False
@@ -546,7 +592,10 @@ def run_yield_prediction(args, *, fewshot):
         model, data.tasks[args.split], config, split=args.split,
         context_percentages=percentages, return_details=True,
     )
-    output = local_path(args.output_dir or Path(config["paths"]["output_dir"]) / task_name / args.split)
+    default_output = Path(config["paths"]["output_dir"])
+    if not fewshot:
+        default_output = default_output / task_name / args.split
+    output = local_path(args.output_dir or default_output)
     output.mkdir(parents=True, exist_ok=True)
     summary = write_yield_tables(predictions, by_task, contexts, output, fewshot=fewshot,
                                  variance_floor=float(settings.get("variance_floor", 1e-4)))

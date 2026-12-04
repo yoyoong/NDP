@@ -25,7 +25,9 @@ class PrepareDataTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.config = load_config(PROJECT_DIR / "configs" / "data.yaml")
-        self.config["data"].update(random_split_num=2, split_method="random", split_ratios=[.7, 0, .3])
+        self.config["data"].update(dataset=["suzuki_miyaura_perera", "buchwald_hartwig_ahneman",
+            "buchwald_hartwig_neves", "buchwald_hartwig_rinehart", "deoxyfluorination_nielsen"],
+            random_split_num=2, split_method="random", random_split_ratios=[.5, .25, .25])
         self.config["paths"] = {"data_root": str(self.root)}
         self.table = fixtures.DataArtifactTests.table
 
@@ -84,15 +86,15 @@ class PrepareDataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CSV changed"):
             prepare(config)
 
-    def test_task_preparation_and_runtime_minimum_are_separate(self):
-        self.config["data"].update(dataset="buchwald_hartwig_neves", split_method="substrate",
-                                    split_ratios=[.34, .33, .33])
+    def test_ood_preparation_and_runtime_minimum_are_separate(self):
+        self.config["data"].update(dataset="buchwald_hartwig_neves", split_method="ood",
+                                    ood_type="reactants", ood_values={"test": ["Brc1ccccc1"]})
         summaries, _ = self.prepare_sources()
         self.assertEqual(len(summaries), 1)
         directory = Path(summaries[0]["data_dir"])
         data = prepare(resolve_dataset_config(self.consumer(directory, minimum=3)))
-        self.assertEqual(data.config["data"]["split_id"], "Substrate1")
-        self.assertTrue(all(len(tasks) == 1 for tasks in data.tasks.values()))
+        self.assertEqual(data.config["data"]["split_id"], "Halide_Br")
+        self.assertTrue([len(data.tasks[stage]) for stage in ("train", "val", "test")] == [2, 1, 1])
         config = self.consumer(directory, minimum=4)
         with self.assertRaisesRegex(ValueError, "min_task_size=4"):
             prepare(resolve_dataset_config(config))
@@ -114,7 +116,7 @@ class PrepareDataTests(unittest.TestCase):
 
     def test_ratio_groups_number_independently_and_share_vectors(self):
         self.config["data"].update(dataset="buchwald_hartwig_neves",
-            split_ratios=[[.7, 0, .3], [.5, 0, .5], [.05, 0, .95]])
+            random_split_ratios=[[.7, 0, .3], [.5, 0, .5], [.05, 0, .95]])
         summaries, calls = self.prepare_sources()
         self.assertEqual(len(summaries), 6)
         self.assertEqual(calls, 3)
@@ -133,7 +135,7 @@ class PrepareDataTests(unittest.TestCase):
             checkpoints.add(config["paths"]["checkpoint_dir"])
             data = prepare(config)
             rows = data.split_assignment.row_indices
-            self.assertLessEqual(set(rows["val"]), set(rows["train"]))
+            self.assertEqual(rows["val"], [])
             self.assertFalse(set(rows["train"]) & set(rows["test"]))
         self.assertEqual(len(checkpoints), 6)
         files = [path for path in self.root.rglob("*") if path.suffix in {".pt", ".csv", ".json"}]
@@ -144,9 +146,103 @@ class PrepareDataTests(unittest.TestCase):
     def test_invalid_ratio_groups_are_rejected(self):
         for ratios in [[.7, 0, .4], [0, 0, 1], [.7, -.1, .4], [True, 0, 0], [.7, .3]]:
             with self.subTest(ratios=ratios):
-                self.config["data"]["split_ratios"] = ratios
-                with self.assertRaisesRegex(ValueError, "split_ratios"):
+                self.config["data"]["random_split_ratios"] = ratios
+                with self.assertRaisesRegex(ValueError, "random_split_ratios"):
                     self.prepare_sources()
+
+    def test_ood_all_datasets_use_the_same_condition_names_and_no_val_files(self):
+        self.config["data"].update(split_method="ood", ood_type="base", ood_values={"test": ["O"]},
+                                   random_split_ratios="ignored for ood")
+        summaries, calls = self.prepare_sources()
+        self.assertEqual((len(summaries), calls), (5, 15))
+        for item in summaries:
+            directory = Path(item["data_dir"])
+            self.assertEqual(item["split_group"], "OOD_split_base")
+            self.assertEqual({p.name for p in directory.glob("*.csv")}, {"train.csv", "test.csv"})
+            for method in METHODS:
+                self.assertEqual({p.name for p in (directory / method).glob("*.pt")}, {"train.pt", "test.pt"})
+                data = prepare(resolve_dataset_config(self.consumer(directory, method)))
+                rows = data.split_assignment.row_indices
+                self.assertEqual(rows["val"], rows["test"])
+                self.assertFalse(set(rows["train"]) & set(rows["test"]))
+                self.assertEqual(data.summary()["validation_source"], "test")
+                self.assertEqual(set(data.frame.iloc[rows["test"]].base), {"O"})
+
+    def test_ood_matches_equivalent_smiles_and_train_selection_is_complement(self):
+        self.config["data"].update(dataset="buchwald_hartwig_neves", split_method="ood", ood_type="reactants",
+                                   ood_values={"train": None, "test": ["BrC1=CC=CC=C1"]})
+        summaries, _ = self.prepare_sources()
+        data = prepare(resolve_dataset_config(self.consumer(summaries[0]["data_dir"])))
+        original = data.split_assignment.row_indices
+        self.assertEqual(set(data.frame.iloc[original["test"]].electrophile), {"Brc1ccccc1"})
+        self.config["data"].update(ood_tag="Br_training", ood_values={"train": ["Brc1ccccc1"]})
+        summaries, calls = self.prepare_sources()
+        self.assertEqual(calls, 0)
+        swapped = prepare(resolve_dataset_config(self.consumer(summaries[0]["data_dir"])))
+        self.assertEqual(swapped.split_assignment.row_indices["train"], original["test"])
+        self.assertEqual(swapped.split_assignment.row_indices["test"], original["train"])
+
+    def test_ood_invalid_selections_and_missing_fields_fail(self):
+        self.config["data"].update(dataset="buchwald_hartwig_neves", split_method="ood", ood_type="reactants")
+        for values in [{}, {"train": [], "test": []}, {"train": ["CN"], "test": ["Brc1ccccc1"]},
+                       {"test": ["not SMILES"]}, {"test": "Brc1ccccc1"}, {"test": ["Fc1ccccc1"]},
+                       {"test": ["CN"]}]:
+            self.config["data"]["ood_values"] = values
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                self.prepare_sources()
+        self.config["data"].update(ood_type="ligand", ood_values={"test": ["P"]})
+        # Neves does not annotate a separate ligand field.
+        with self.assertRaises((KeyError, ValueError)):
+            self.prepare_sources()
+
+    def test_multiple_datasets_ratios_and_methods_keep_every_requested_split(self):
+        names = ["buchwald_hartwig_neves", "buchwald_hartwig_rinehart"]
+        self.config["data"].update(dataset=names, split_method=["random", "ood"],
+            random_split_ratios=[[.5, .25, .25], [.7, 0, .3]], ood_type="base", ood_values={"test": ["O"]})
+        summaries, calls = self.prepare_sources()
+        self.assertEqual((len(summaries), calls), (10, 6))
+        for name in names:
+            selected = [item for item in summaries if item["dataset"] == name]
+            self.assertEqual([item["split_group"] for item in selected],
+                ["Random_split_50_25_25"] * 2 + ["Random_split_70_30"] * 2 + ["OOD_split_base"])
+            for item in selected:
+                data = prepare(resolve_dataset_config(self.consumer(item["data_dir"])))
+                rows = data.split_assignment.row_indices
+                if item["ood_type"]:
+                    self.assertEqual(rows["val"], rows["test"])
+                else:
+                    self.assertFalse(set(rows["train"]) & set(rows["val"]))
+                    self.assertFalse(set(rows["test"]) & set(rows["val"]))
+                    self.assertEqual(sum(map(len, rows.values())), 9)
+
+    def test_ood_tag_names_all_artifacts_and_rejects_conflicting_membership(self):
+        self.config["data"].update(dataset="buchwald_hartwig_neves", split_method="ood", ood_type="reactants",
+            ood_tag="Halide_Br", ood_values={"test": ["Brc1ccccc1"]})
+        summaries, _ = self.prepare_sources()
+        directory = Path(summaries[0]["data_dir"])
+        self.assertEqual(directory.parts[-2:], ("OOD_split_reactants", "Halide_Br"))
+        config = resolve_dataset_config(self.consumer(directory))
+        for setting in ("split_dir", "checkpoint_dir", "output_dir", "experiment_dir"):
+            self.assertEqual(Path(config["paths"][setting]).parts[-2:], ("OOD_split_reactants", "Halide_Br"))
+        self.assertEqual(config["data"]["ood_tag"], "Halide_Br")
+        before = {path: path.stat().st_mtime_ns for path in directory.rglob("*") if path.is_file()}
+        self.assertEqual(self.prepare_sources()[1], 0)
+        self.assertEqual(before, {path: path.stat().st_mtime_ns for path in before})
+        self.config["data"]["ood_values"] = {"test": ["Clc1ccccc1"]}
+        with self.assertRaisesRegex(ValueError, "ood_tag.*different split"):
+            self.prepare_sources()
+        self.config["data"]["ood_tag"] = "Halide_Cl"
+        other, calls = self.prepare_sources()
+        self.assertEqual(calls, 0)
+        self.assertEqual(Path(other[0]["data_dir"]).name, "Halide_Cl")
+
+    def test_ood_tag_must_be_a_safe_single_directory_name(self):
+        self.config["data"].update(dataset="buchwald_hartwig_neves", split_method="ood", ood_type="reactants",
+                                   ood_values={"test": ["Brc1ccccc1"]})
+        for tag in (None, "", " ", ".", "..", "../escape", "/absolute", "a/b", "a\\b", True, 1, "a\n"):
+            self.config["data"]["ood_tag"] = tag
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "ood_tag"):
+                self.prepare_sources()
 
 
 if __name__ == "__main__":

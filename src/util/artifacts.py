@@ -17,6 +17,14 @@ def versioned_name(name: str, version: str = "") -> str:
     return f"{path.stem}-{version}{path.suffix}" if version else name
 
 
+def validate_experiment_name(value):
+    if (not isinstance(value, str) or not value or value != value.strip()
+            or value in {".", ".."} or any(c in value for c in ("/", "\\"))
+            or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+        raise ValueError("experiment_name must be a nonempty filename/folder label without slashes")
+    return value
+
+
 TRAINING_NAMES = {
     "best.ckpt": "best.ckpt", "last.ckpt": "last.ckpt",
 }

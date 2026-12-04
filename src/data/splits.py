@@ -16,19 +16,26 @@ STAGES = ("train", "val", "test")
 SOURCE_PATHS = ("raw_data", "processed_data", "reagent_dictionary", "predefined_split_files")
 
 
+def artifact_stages(config):
+    """OOD validation aliases test in memory; no duplicate val file is saved."""
+    return ("train", "test") if config["data"]["split_method"] == "ood" else STAGES
+
+
 def split_ratio_name(config):
     """Use train/test percentages for zero-val splits, otherwise all three."""
     data = config["data"]
+    if data["split_method"] == "ood":
+        return "OOD_split_" + data["ood_type"]
     prefix = data["split_method"].capitalize() + "_split_"
     if data.get("predefined_split"):
         return prefix + "predefined"
-    ratios = data["split_ratios"]
+    ratios = data.get("random_split_ratios", data.get("split_ratios"))
     if (not isinstance(ratios, (list, tuple)) or len(ratios) != 3
             or any(isinstance(value, bool) or not isinstance(value, (int, float))
                    or not math.isfinite(value) or value < 0 for value in ratios)
             or not math.isclose(sum(ratios), 1, abs_tol=1e-9)
             or ratios[0] <= 0 or ratios[2] <= 0):
-        raise ValueError("data.split_ratios must be [train, val, test], sum to 1, and allocate train and test")
+        raise ValueError("data.random_split_ratios must be [train, val, test], sum to 1, and allocate train and test")
     selected = [ratios[0], ratios[2]] if ratios[1] == 0 else ratios
     return prefix + "_".join(format(value * 100, ".12g") for value in selected)
 
@@ -39,7 +46,7 @@ def split_ratio_directory(config):
 
 
 def dataset_split_directories(config):
-    """Yield both ratio-grouped and historical numbered split directories."""
+    """Yield grouped numbered/tagged splits and historical flat directories."""
     root = Path(config["paths"].get("data_root", ROOT / "data")) / config["data"]["dataset"]
     if root.is_dir():
         for path in sorted(root.iterdir()):
@@ -57,17 +64,22 @@ def split_definition(config):
     data = config["data"]
     if data.get("data_dir"):
         return read_split_manifest(data["data_dir"])["definition"]
-    return {
+    definition = {
         "dataset": data["dataset"], "split_method": data["split_method"],
-        "seed": int(config["seed"]), "task_fields": list(data["task_fields"]),
+        "seed": int(config["seed"]) if data["split_method"] == "random" else 0,
+        "task_fields": list(data["task_fields"]),
         "min_task_size": int(data.get("min_task_size", 1)),
-        "split_ratios": None if data.get("predefined_split") else list(data["split_ratios"]),
         "categorical_conditions": list(data["categorical_conditions"]),
         "continuous_conditions": list(data["continuous_conditions"]),
         "processor": data["processor"], "sheet_name": data["sheet_name"],
         "columns": data["columns"],
         "source_paths": {key: config["paths"][key] for key in SOURCE_PATHS if key in config["paths"]},
     }
+    if data["split_method"] == "ood":
+        definition.update(ood_type=data["ood_type"], ood_tag=data["ood_tag"], ood_values=data["ood_values"])
+    else:
+        definition["random_split_ratios"] = None if data.get("predefined_split") else list(data["random_split_ratios"])
+    return definition
 
 
 def split_identity(config):
@@ -88,12 +100,21 @@ def read_split_manifest(directory):
 
 
 def split_directory(config):
-    """Find an existing matching split, otherwise suggest the next free number."""
+    """Use explicit OOD tags; assign random splits the next free number."""
     if config["data"].get("data_dir"):
         return Path(config["data"]["data_dir"])
     root = split_ratio_directory(config)
-    prefix = config["data"]["split_method"].capitalize()
     identity = split_identity(config)
+    if config["data"]["split_method"] == "ood":
+        directory = root / config["data"]["ood_tag"]
+        if (directory / "split.json").is_file():
+            if read_split_manifest(directory)["identity"] != identity:
+                raise ValueError(f"data.ood_tag={directory.name!r} already belongs to a different split: {directory}. "
+                                 "Choose a different ood_tag for different OOD values or preparation settings")
+        elif directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+            raise ValueError(f"OOD tag directory is occupied without a split manifest: {directory}")
+        return directory
+    prefix = "Random"
     selected = config["paths"].get("split_dir")
     if selected:
         candidate = Path(selected)
@@ -124,7 +145,7 @@ def saved_split_rows(config, frame_fingerprint):
 
 
 def save_split_manifest(config, frame_fingerprint, assignment):
-    """Reserve a numbered directory under a lock before any CSV or tensor writes."""
+    """Reserve the split directory under a lock before any CSV or tensor writes."""
     from src.features.extract_features import atomic_write
 
     root = local_path(split_ratio_directory(config))
@@ -163,7 +184,7 @@ def select_data_directory(config):
     if not (directory / "split.json").is_file():
         raise FileNotFoundError(f"Prepared split not found: {directory}/split.json. "
                                 "Run python -m src.data.prepare_data --config configs/data.yaml first; "
-                                "data.data_dir must stop at Random1/Substrate1, before the feature directory")
+                                "data.data_dir must stop at Random1 or the ood_tag directory, before the feature directory")
     manifest = read_split_manifest(directory)
     definition = manifest["definition"]
     prepared = manifest.get("prepared")
@@ -172,14 +193,31 @@ def select_data_directory(config):
                          "Run python -m src.data.prepare_data --config configs/data.yaml first")
     result["features"] = deepcopy(prepared["features"])
     result["data"]["dataset"] = definition["dataset"]
-    result["data"]["predefined_split"] = definition["split_ratios"] is None
+    if definition["split_method"] not in {"random", "ood"}:
+        raise ValueError("Legacy task-ratio splits must be prepared again with split_method: ood, ood_type and ood_values")
+    if definition["split_method"] == "ood" and definition.get("ood_tag", directory.name) != directory.name:
+        raise ValueError(f"Prepared OOD directory name must match its data.ood_tag: {directory}")
+    ratios = definition.get("random_split_ratios", definition.get("split_ratios"))
+    result["data"].pop("split_ratios", None)
+    result["data"].pop("legacy_validation_subset", None)
+    result["data"]["predefined_split"] = definition["split_method"] == "random" and ratios is None
+    # Old prepared random splits intentionally reused 10% of train as validation.
+    # Keep their membership/identity intact; new preparations never use this rule.
+    if "split_ratios" in definition and ratios is not None and ratios[1] == 0:
+        result["data"]["legacy_validation_subset"] = True
     result["data"]["split_seed"] = definition["seed"]
     result["data"]["split_min_task_size"] = definition["min_task_size"]
     for key in ("split_method", "task_fields", "categorical_conditions",
                 "continuous_conditions", "processor", "sheet_name", "columns"):
         result["data"][key] = deepcopy(definition[key])
-    if definition["split_ratios"] is not None:
-        result["data"]["split_ratios"] = definition["split_ratios"]
+    if definition["split_method"] == "random":
+        result["data"]["random_split_ratios"] = ratios
+        result["data"].pop("ood_type", None)
+        result["data"].pop("ood_tag", None)
+        result["data"].pop("ood_values", None)
+    else:
+        result["data"].update(ood_type=definition["ood_type"], ood_tag=definition.get("ood_tag", directory.name),
+                               ood_values=deepcopy(definition["ood_values"]))
     paths = result.setdefault("paths", {})
     for key in SOURCE_PATHS:
         paths.pop(key, None)

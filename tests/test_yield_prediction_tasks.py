@@ -116,8 +116,7 @@ class YieldPredictionTaskTests(unittest.TestCase):
         self.assertNotIn("resolved_config", metadata)
 
     def test_fewshot_preserves_task_context_results_and_macro_averages_by_level(self):
-        self.config["data"].update(split_method="substrate", use_context=True)
-        self.config["evaluation"]["finetune"] = False
+        self.config["data"].update(split_method="ood", use_context=True)
         self.tasks.append(task("reaction-b", 12, start=100, offset=.15))
         output = self.run_task(fewshot_main)
         self.assertEqual({path.name for path in output.iterdir()}, {
@@ -146,9 +145,35 @@ class YieldPredictionTaskTests(unittest.TestCase):
         self.assertTrue({"task_id", "context_percentage", "context_size"}.issubset(predictions.columns))
         self.assertTrue({"predicted_yield", "std"}.isdisjoint(predictions.columns))
         self.assertTrue(set(METRICS).issubset(summary.columns))
+        self.assertTrue(all(not call["options"]["finetune"] for call in self.model.calls))
+        self.assertFalse(by_task.finetune_applied.any())
+        metadata = json.loads((output / "evaluation_metadata.json").read_text())
+        self.assertFalse(metadata["context_adaptation"]["finetune"])
+        self.assertFalse(metadata["config"]["evaluation"]["finetune"])
+
+    def test_fewshot_finetune_requires_explicit_flag_and_preserves_tuning_settings(self):
+        self.config["data"].update(split_method="ood", use_context=True)
+        self.config["evaluation"].update(finetune_steps=9, finetune_lr=.002,
+                                         finetune_prior_strength=.003, finetune_objective="prediction")
+        cases = ((False, ("--finetune",), True, 9),
+                 (True, ("--no-finetune",), False, 9),
+                 (True, ("--finetune-steps", "7"), False, 7))
+        for saved, flags, enabled, steps in cases:
+            with self.subTest(saved=saved, flags=flags), patch("src.metrics.reporting.make_fewshot_yield_plots"):
+                self.config["evaluation"]["finetune"] = saved
+                self.model.calls.clear()
+                output = self.run_task(fewshot_main, *flags)
+                metadata = json.loads((output / "evaluation_metadata.json").read_text())
+                expected = dict(finetune=enabled, finetune_steps=steps, finetune_lr=.002,
+                                finetune_prior_strength=.003, finetune_objective="prediction")
+                self.assertEqual(metadata["context_adaptation"], expected)
+                for call in self.model.calls:
+                    self.assertEqual({key: call["options"][key] for key in expected}, expected)
+                by_task = pd.read_csv(output / "metrics_by_task.csv")
+                self.assertEqual(by_task.finetune_applied.tolist(), [False, enabled])
 
     def test_wrong_split_is_rejected_before_loading_checkpoint(self):
-        for main, method, expected in ((general_main, "substrate", "fewshot_yield_prediction"),
+        for main, method, expected in ((general_main, "ood", "fewshot_yield_prediction"),
                                        (fewshot_main, "random", "general_yield_prediction")):
             with self.subTest(method=method), patch("src.workflow.configuration", return_value={
                 "data": {"split_method": method},
@@ -158,7 +183,7 @@ class YieldPredictionTaskTests(unittest.TestCase):
                 load.assert_not_called()
 
     def test_fewshot_keeps_zero_context_baselines_and_omits_single_level_curves(self):
-        self.config["data"].update(split_method="substrate", use_context=True)
+        self.config["data"].update(split_method="ood", use_context=True)
         self.config["evaluation"]["finetune"] = False
         baseline = self.run_task(fewshot_main, "--context-percentages", "0")
         self.assertTrue(pd.read_csv(baseline / "contexts.csv").empty)
@@ -170,13 +195,14 @@ class YieldPredictionTaskTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "trained with Context"):
             self.run_task(fewshot_main, "--context-percentages", "25")
 
-    def test_default_result_directories_separate_tasks_and_splits(self):
+    def test_ood_default_reports_use_run_output_directory(self):
         general = self.run_task(general_main, explicit_output=False)
         self.assertEqual(general, self.root / "general_yield_prediction/test")
-        self.config["data"].update(split_method="substrate", use_context=True)
+        self.config["data"].update(split_method="ood", use_context=True)
         self.config["evaluation"]["finetune"] = False
-        fewshot = self.run_task(fewshot_main, "--split", "val", "--context-percentages", "25", explicit_output=False)
-        self.assertEqual(fewshot, self.root / "fewshot_yield_prediction/val")
+        fewshot = self.run_task(fewshot_main, "--context-percentages", "25", explicit_output=False)
+        self.assertEqual(fewshot, self.root)
+        self.assertFalse((self.root / "fewshot_yield_prediction").exists())
         self.assertTrue((general / "metrics.csv").is_file())
 
     def test_general_command_has_no_context_or_finetune_options(self):

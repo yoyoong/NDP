@@ -2,12 +2,27 @@
 seed: 42
 
 data:
-  dataset: [suzuki_miyaura_perera, buchwald_hartwig_ahneman, buchwald_hartwig_neves, buchwald_hartwig_rinehart, deoxyfluorination_nielsen]
-  # A list such as [random, substrate] prepares both methods.
-  split_method: random
-  random_split_num: 5  # Five independent splits per ratio, seeds 42..46.
-  # Each item is [train, validation, test]. A zero validation ratio reuses 10% of train.
-  split_ratios: [[0.7, 0, 0.3], [0.5, 0, 0.5], [0.3, 0, 0.7], [0.2, 0, 0.8], [0.1, 0, 0.9], [0.05, 0, 0.95]]
+  # For random preparation this may also be a list of dataset names.
+  dataset: buchwald_hartwig_ahneman
+  split_method: ood  # random or ood; [random, ood] prepares both.
+  random_split_num: 5  # Used only by random, seeds 42..46.
+  # Only used by random; disjoint train/val/test (0 means no validation).
+  # Also accepts a list of triples for multiple ratio groups.
+  random_split_ratios: [0.7, 0.15, 0.15]
+  # Same semantic names across datasets: reactants, catalyst, ligand, base,
+  # solvent, additive, reagent, product, reaction, temperature, time, etc.
+  ood_type: reactants
+  ood_tag: Halide_I  # Leaf directory for data, checkpoints and outputs.
+  # Set exactly one nonempty list. The other side is the complement.
+  # reactants matches ANY listed molecular SMILES, after canonicalization.
+  ood_values:
+    train: null
+    test:
+      - IC1=NC=CC=C1
+      - IC1=CN=CC=C1
+      - IC1=CC=C(CC)C=C1
+      - IC1=CC=C(OC)C=C1
+      - IC1=CC=C(C(F)(F)F)C=C1
 
 preparation:
   cpu_threads: 4

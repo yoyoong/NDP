@@ -32,7 +32,7 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
                        "evaluation": {"repeats": 1, "num_samples": 4, "sampling_steps": 2}}
         (self.root / "configs/ndp_yield_random.yaml").write_text(yaml.safe_dump(self.config))
         (self.root / "configs/data.yaml").write_text(yaml.safe_dump(
-            {"seed": 42, "data": {"split_ratios": [[.7, 0, .3], [.5, 0, .5]]}}))
+            {"seed": 42, "data": {"random_split_ratios": [[.7, 0, .3], [.5, 0, .5]]}}))
         self.directories = []
         for ratio in ([.7, 0, .3], [.5, 0, .5]):
             group = batch.split_ratio_name({"data": {"split_method": "random", "split_ratios": ratio}})
@@ -163,6 +163,22 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
             self.run_cli()
         run.assert_not_called()
         self.assertFalse((self.root / "outputs").exists())
+
+    def test_new_random_policy_is_preferred_when_a_legacy_split_has_the_same_seed(self):
+        import shutil
+        original = self.directories[0]
+        selected = original.parent / "Random99"
+        shutil.copytree(original, selected)
+        path = selected / "split.json"
+        manifest = json.loads(path.read_text())
+        definition = manifest["definition"]
+        definition["random_split_ratios"] = definition.pop("split_ratios")
+        manifest["identity"] = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
+        path.write_text(json.dumps(manifest))
+        with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess):
+            output = self.run_cli("--ratios", "70:30", "--runs", "1")
+        plan = json.loads((output / "experiment.json").read_text())
+        self.assertEqual(plan["jobs"][0]["data_dir"], str(selected))
 
     def test_resume_flag_restarts_interrupted_evaluation_with_fresh_training(self):
         calls = []

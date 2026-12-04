@@ -25,7 +25,7 @@ def main():
     p.add_argument("--mode",choices=["yield","joint"])
     p.add_argument("--max-epochs","--epochs",dest="max_epochs",type=int,
         help="Total training epochs, including completed epochs when resuming")
-    p.add_argument("--run-name",default=None,help="Filename suffix, e.g. yield gives best-yield.ckpt")
+    p.add_argument("--run-name",default=None,help="Override experiment_name, or set the checkpoint suffix for legacy configs")
     p.add_argument("--checkpoint-dir")
     p.add_argument("--output-dir")
     p.add_argument("--resume",nargs="?",const=True,
@@ -55,6 +55,7 @@ def train_split(c,args):
     torch.set_num_threads(int(c["training"].get("cpu_threads",4)))
     device=torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
     data=prepare(c)
+    has_validation=bool(data.tasks["val"])
     paths=run_paths(c,args)
     model=build_model(c,data).to(device)
     if args.init_checkpoint:
@@ -88,7 +89,9 @@ def train_split(c,args):
         ema.load_state_dict(payload.get("ema_state_dict",payload["state_dict"]))
         optimizer.load_state_dict(payload["optimizer"])
         start_epoch=int(payload.get("epoch",0))
-        step,stopper.best=int(payload["step"]),float(payload["best_validation_r2"])
+        step=int(payload["step"])
+        if payload.get("best_validation_r2") is not None:
+            stopper.best=float(payload["best_validation_r2"])
         stopper.wait=int(payload.get("early_stopping_wait",0))
         if "epoch" not in payload:
             print(f"Legacy step checkpoint: retaining step={step}; epoch count starts at 0.",flush=True)
@@ -103,9 +106,12 @@ def train_split(c,args):
     print(f"Data={c['data']['data_dir']}; representation={c['data']['representation']}",flush=True)
     print(f"Mode={model.mode}; device={device}; train/val/test={data.split_row_counts}; "
           f"epochs={start_epoch}/{total}",flush=True)
-    print(f"Checkpoints: {paths.checkpoints}; outputs: {paths.output}; version: {paths.version or 'base'}",flush=True)
+    label = "experiment" if "experiment_name" in c else "version"
+    print(f"Checkpoints: {paths.checkpoints}; outputs: {paths.output}; {label}: {paths.version or 'base'}",flush=True)
     loggers=build_loggers(c,run_id=payload.get("wandb_run_id"))
-    print(f"W&B enabled={bool(loggers)}; select best by val/r2",flush=True)
+    validation_source=data.summary()["validation_source"]
+    print(f"W&B enabled={bool(loggers)}; validation source={validation_source}; "
+          f"checkpoint selection={'val/r2' if has_validation else 'last epoch'}",flush=True)
     wandb_id=getattr(loggers[0].experiment,"id",None) if loggers else None
     batches=epoch_batch_count(train_tasks,random_split=c["data"]["split_method"]=="random",
         task_batch_size=batch_tasks,max_target_points=model.max_targets)
@@ -130,15 +136,19 @@ def train_split(c,args):
                 score=None
                 if epoch%every==0 or epoch==total:
                     ema.eval()
-                    score=validation(ema,data.tasks["val"],c,on_task=progress.validation_update)
-                    if not np.isfinite(score):raise FloatingPointError("Nonfinite validation score")
-                    improved,stopped=stopper.observe(score)
-                    for logger in loggers:logger.log_metrics({"val/r2":score,"epoch":epoch},step=step)
+                    improved=True
+                    if has_validation:
+                        score=validation(ema,data.tasks["val"],c,on_task=progress.validation_update)
+                        if not np.isfinite(score):raise FloatingPointError("Nonfinite validation score")
+                        improved,stopped=stopper.observe(score)
+                        for logger in loggers:logger.log_metrics({"val/r2":score,"epoch":epoch},step=step)
                     if improved:
                         ema.save_checkpoint(paths.weight("best.ckpt"),epoch=epoch,step=step,
-                            best_validation_r2=stopper.best,config=c,split_identity=split_identity(c))
+                            best_validation_r2=stopper.best if has_validation else None,
+                            validation_source=validation_source,config=c,split_identity=split_identity(c))
                         save_run_config(c,paths,selected=True)
-                    model.save_checkpoint(paths.last,epoch=epoch,step=step,best_validation_r2=stopper.best,
+                    model.save_checkpoint(paths.last,epoch=epoch,step=step,
+                        best_validation_r2=stopper.best if has_validation else None,validation_source=validation_source,
                         early_stopping_wait=stopper.wait,wandb_run_id=wandb_id,
                         optimizer=optimizer.state_dict(),ema_state_dict=ema.state_dict(),config=c,split_identity=split_identity(c),
                         rng_state=torch.get_rng_state(),
@@ -149,7 +159,8 @@ def train_split(c,args):
     finally:
         finish_loggers(loggers,status)
     if stopped:print(f"Early stopping: val/r2 did not improve for {stopper.wait} validation checks.",flush=True)
-    print(f"Best checkpoint: {paths.weight('best.ckpt')}; val/r2={stopper.best:.6f}",flush=True)
+    selection=f"val/r2={stopper.best:.6f}" if has_validation else "last epoch (no validation rows)"
+    print(f"Best checkpoint: {paths.weight('best.ckpt')}; {selection}",flush=True)
     print(f"Last checkpoint: {paths.last}",flush=True)
     command="general_yield_prediction" if c["data"]["split_method"]=="random" else "fewshot_yield_prediction"
     print(f"Evaluate: python -m src.{command} --config {quote(str(paths.weight('config.yaml')))}",flush=True)

@@ -40,7 +40,8 @@ class DataArtifactTests(unittest.TestCase):
         return resolve_dataset_config({
             "seed": seed,
             "data": {"dataset": dataset, "representation": representation, "split_method": "random",
-                     "split_ratios": [.5, .25, .25], "min_task_size": 1, "task_batch_size": 1},
+                     "random_split_ratios": [.5, .25, .25], "min_task_size": 1, "task_batch_size": 1,
+                     "ood_tag": "Halide_Br"},
             "paths": {"data_root": str(self.root)},
         })
 
@@ -166,7 +167,7 @@ class DataArtifactTests(unittest.TestCase):
         ) as encoder:
             data = ReactionTaskDataModule(first)
             data.setup()
-            for change in [{"seed": 123}, {"split_method": "base"}]:
+            for change in [{"seed": 123}, {"split_method": "ood", "ood_type": "base", "ood_values": {"test": ["O"]}}]:
                 config = deepcopy(first)
                 if "seed" in change:
                     config["seed"] = change["seed"]
@@ -270,20 +271,23 @@ class DataArtifactTests(unittest.TestCase):
             reused.setup()
             encoder.assert_not_called()
 
-    def test_substrate_seeds_get_distinct_numbered_directories(self):
+    def test_ood_values_define_identity_independently_of_seed(self):
         with patch("src.data.dataset.read_table", side_effect=self.table), patch(
             "src.features.extract_features.generate_features", side_effect=synthetic_features,
         ):
-            for seed in [42, 43]:
+            directories = []
+            for seed, selected in [(42, "Brc1ccccc1"), (43, "Brc1ccccc1"), (43, "Clc1ccccc1")]:
                 config = self.config(seed=seed)
-                config["data"]["split_method"] = "substrate"
+                config["data"].update(split_method="ood", ood_type="reactants",
+                    ood_tag="Halide_Br" if selected.startswith("Br") else "Halide_Cl", ood_values={"test": [selected]})
                 data = ReactionTaskDataModule(config)
                 data.setup()
-                self.assertEqual(data.config["data"]["split_id"], f"Substrate{seed - 41}")
-                manifest = read_split_manifest(data.config["paths"]["split_dir"])
-                self.assertEqual(manifest["definition"]["seed"], seed)
-                tasks = [set(values) for values in data.split_assignment.task_ids.values()]
-                self.assertFalse(tasks[0] & tasks[1] or tasks[0] & tasks[2] or tasks[1] & tasks[2])
+                directories.append(data.config["paths"]["split_dir"])
+                self.assertEqual(data.split_assignment.row_indices["val"], data.split_assignment.row_indices["test"])
+                self.assertFalse(set(data.split_assignment.task_ids["train"]) & set(data.split_assignment.task_ids["test"]))
+                self.assertEqual(set(Path(directories[-1]).glob("val.*")), set())
+            self.assertEqual(directories[0], directories[1])
+            self.assertNotEqual(directories[0], directories[2])
 
     def test_random_split_count_requires_a_positive_integer(self):
         for value in [0, -1, True, 1.5, "2"]:

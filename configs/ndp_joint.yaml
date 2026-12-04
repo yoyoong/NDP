@@ -1,16 +1,17 @@
-# Joint condition/yield diffusion; training requires a task split.
+# Joint condition/yield diffusion; training requires an OOD split.
 seed: 42
+experiment_name: joint
 
 logging:
   wandb:
     enabled: false
     project: NDP
-    name: buchwald_hartwig_ahneman.substrate.joint
+    name: buchwald_hartwig_ahneman.ood-reactants.joint
     mode: online
 
-# Select an already prepared task split via data.data_dir.
+# Select an already prepared OOD split via data.data_dir.
 data:
-  data_dir: /home/hongyuyang_cluster/project/NDP/data/suzuki_miyaura_perera/Substrate_split_70_15_15/Substrate1
+  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_Br
   representation: drfp
   min_task_size: 10
   use_context: true

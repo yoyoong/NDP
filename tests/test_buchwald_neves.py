@@ -84,12 +84,13 @@ class NevesDatasetTests(unittest.TestCase):
             raw_path, dictionary_path = Path(directory) / "raw.csv", Path(directory) / "dictionary.csv"
             self.raw.to_csv(raw_path, index=False)
             self.dictionary.to_csv(dictionary_path, index=False)
-            for method in ["random", "substrate"]:
+            for method in ["random", "ood"]:
                 with self.subTest(method=method):
                     config = resolve_dataset_config({
                         "seed": 42,
                         "data": {"dataset": "neves", "representation": "drfp", "split_method": method,
-                                 "split_ratios": [.5, .25, .25], "min_task_size": 1},
+                                 "random_split_ratios": [.5, .25, .25], "min_task_size": 1,
+                                 "ood_type": "reactants", "ood_tag": "Halide_Br", "ood_values": {"test": ["Brc1ccccc1"]}},
                         "paths": {"raw_data": str(raw_path), "reagent_dictionary": str(dictionary_path)},
                     })
                     frame, _, continuous = load_reaction_frame(config)
@@ -107,11 +108,15 @@ class NevesDatasetTests(unittest.TestCase):
                             pd.testing.assert_series_equal(rows[field], expected[field])
                         self.assertTrue(rows.reactants.str.contains("CN", regex=False).all())
                     ids = [set(frame.iloc[assignment.row_indices[name]].source_row) for name in exported]
-                    self.assertFalse(ids[0] & ids[1] or ids[0] & ids[2] or ids[1] & ids[2])
+                    self.assertFalse(ids[0] & ids[2])
+                    if method == "random":
+                        self.assertFalse(ids[0] & ids[1] or ids[1] & ids[2])
+                    else:
+                        self.assertEqual(ids[1], ids[2])
                     self.assertEqual(set.union(*ids), {1, 3, 4, 6, 7})
-                    if method == "substrate":
+                    if method == "ood":
                         tasks = [set(assignment.task_ids[name]) for name in exported]
-                        self.assertFalse(tasks[0] & tasks[1] or tasks[0] & tasks[2] or tasks[1] & tasks[2])
+                        self.assertFalse(tasks[0] & tasks[2])
                     config["features"]["inputs"]["include_conditions"] = True
                     records = build_reaction_inputs(frame, config)
                     self.assertEqual(set(records[0].agents), {"CC", "O", "CO"})

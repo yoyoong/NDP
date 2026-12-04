@@ -59,7 +59,7 @@ def parse_ratio(value):
         total = sum(parts)
         if math.isclose(total, 100., abs_tol=1e-9):
             parts = [part / 100 for part in parts]
-        split_ratio_name({"data": {"split_method": "random", "split_ratios": parts}})
+        split_ratio_name({"data": {"split_method": "random", "random_split_ratios": parts}})
         return parts
     except (TypeError, ValueError) as error:
         raise argparse.ArgumentTypeError(f"Invalid ratio {value!r}; use e.g. 70:30 or 70:10:20") from error
@@ -94,11 +94,11 @@ def build_plan(args):
     else:
         data_root = resolve_path(config.get("paths", {}).get("data_root", "data"))
     output = local_path(resolve_path(args.output_dir or f"outputs/ndp_random_splits/{dataset}/{representation}"))
-    ratios = args.ratios or preparation["data"]["split_ratios"]
+    ratios = args.ratios or preparation["data"]["random_split_ratios"]
     if ratios and isinstance(ratios[0], (int, float)):
         ratios = [ratios]
     ratios = [list(ratio) for ratio in ratios]
-    groups = [split_ratio_name({"data": {"split_method": "random", "split_ratios": ratio}})
+    groups = [split_ratio_name({"data": {"split_method": "random", "random_split_ratios": ratio}})
               for ratio in ratios]
     if not groups or len(groups) != len(set(groups)):
         raise ValueError("Provide distinct split ratios")
@@ -118,10 +118,16 @@ def build_plan(args):
             manifest = read_split_manifest(directory)
             definition = manifest["definition"]
             if (definition.get("dataset") != dataset or definition.get("split_method") != "random"
-                    or definition.get("split_ratios") != ratio):
+                    or definition.get("random_split_ratios", definition.get("split_ratios")) != ratio):
                 raise ValueError(f"Split metadata does not match {dataset}/{group}: {directory}")
             seed = definition["seed"]
             if seed in candidates:
+                previous = candidates[seed][1]["definition"]
+                if ("random_split_ratios" in previous) != ("random_split_ratios" in definition):
+                    if "random_split_ratios" in previous:
+                        continue
+                    candidates[seed] = (directory, manifest)
+                    continue
                 raise ValueError(f"Ambiguous prepared splits for {group}, seed={seed}")
             candidates[seed] = (directory, manifest)
         for repeat, seed in enumerate(range(start_seed, start_seed + args.runs), 1):

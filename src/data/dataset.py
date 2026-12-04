@@ -4,7 +4,6 @@ import copy
 import hashlib
 import json
 import re
-from collections import Counter
 from dataclasses import dataclass
 from functools import reduce
 from pathlib import Path
@@ -116,8 +115,6 @@ DATASETS: Dict[str, Dict[str, Any]] = {
                 split: DATASET_DIR / "USPTO_yields" / name / f"{split}.csv"
                 for split in SPLIT_NAMES
             },
-            "default_split_method": "random",
-            "default_task_axis": "reaction",
             "categorical_conditions": [],
             "continuous_conditions": [],
             "task_fields": ["reaction"],
@@ -143,7 +140,6 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         "processor": "buchwald_ahneman",
         "raw_data": HTE_DIR / "Buchwald–Hartwig_Ahneman.xlsx",
         "sheet_name": "FullCV_01",
-        "default_task_axis": "substrate",
         "categorical_conditions": ["ligand", "base", "additive"],
         "continuous_conditions": [],
         "task_fields": ["electrophile", "nucleophile"],
@@ -178,7 +174,6 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         "aliases": ["reaxys", "reaxys_multicondi", "reaxys-multicondi-yield"],
         "processor": "reaxys_multicondi_yield",
         "raw_data": DATASET_DIR / "Reaxys-MultiCondi-Yield" / "Reaxys-MultiCondi-Yield.csv",
-        "default_task_axis": "reaction",
         # Keep reaction-task and random-row artefacts separate.  This also
         # prevents checkpoints from the former predefined/pointwise workflow
         # from being picked up by the new reaction-task evaluation.
@@ -215,47 +210,35 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     data = resolved.setdefault("data", {})
     dataset = _dataset_key(str(data.get("dataset")))
     spec = DATASETS[dataset]
-    default_task_axis = str(spec.get("default_task_axis", "substrate"))
-    legacy_task_axis = data.get("task_axis")
-    if "split_method" in data and legacy_task_axis is not None:
-        if str(data["split_method"]) != str(legacy_task_axis):
-            raise ValueError(
-                "data.split_method and the deprecated data.task_axis disagree; "
-                "remove task_axis and keep split_method"
-            )
-    default_split_method = str(spec.get("default_split_method", default_task_axis))
-    split_method = str(data.get("split_method", legacy_task_axis or default_split_method))
-    task_axis = default_task_axis if split_method == "random" else split_method
-    # Grouping is independent of the prediction schema and the molecular
-    # representation. A catalyst/ligand task can contain many substrate cores.
-    task_axes = {
-        "substrate": {"task_fields": list(spec["task_fields"])},
-        "reaction": {"task_fields": ["reaction"]},
-        **{name: {"task_fields": [name]} for name in
-           ("catalyst", "ligand", "base", "solvent", "additive", "reagent")},
-    }
-    if task_axis == "task":
-        if not data.get("task_fields"):
-            raise ValueError("data.split_method=task requires nonempty data.task_fields")
-        axis_spec = {"task_fields": list(data["task_fields"])}
-    elif task_axis not in task_axes:
-        raise KeyError(
-            f"Unknown data.split_method={split_method!r} for {dataset}. "
-            f"Available methods: {sorted([*task_axes, 'random', 'task'])}"
-        )
+    split_method = str(data.get("split_method", "random"))
+    if split_method not in {"random", "ood"}:
+        raise ValueError("data.split_method must be random or ood; use data.ood_type: reactants "
+                         "instead of substrate and specify data.ood_values")
+    if "split_ratios" in data:
+        raise ValueError("Rename data.split_ratios to data.random_split_ratios (used only for random)")
+    data.pop("task_axis", None)
+    if split_method == "ood":
+        from src.data.ood import resolve_ood_settings
+        resolve_ood_settings(data)
+        data["task_fields"] = (list(spec["task_fields"]) if data["ood_type"] == "reactants"
+                               else [data["ood_type"]])
+        data["split_seed"] = 0  # Explicit OOD membership is independent of RNG seeds.
     else:
-        axis_spec = task_axes[task_axis]
+        data.setdefault("random_split_ratios", [.7, .15, .15])
+        data["task_fields"] = list(spec["task_fields"])
+        if not data.get("data_dir"):
+            data["split_seed"] = int(resolved["seed"])
     data["dataset"] = dataset
     data["split_method"] = split_method
     data.setdefault("random_split_num", 1)
     count = data["random_split_num"]
-    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+    if split_method == "random" and (isinstance(count, bool) or not isinstance(count, int) or count < 1):
         raise ValueError("data.random_split_num must be a positive integer")
     if spec.get("predefined_split", False):
-        if split_method != default_split_method:
+        if split_method != "random":
             raise ValueError(
                 f"Dataset {dataset} has source-provided train/val/test files and only "
-                f"supports data.split_method={default_split_method!r}"
+                "supports data.split_method='random'"
             )
         data["predefined_split"] = True
     else:
@@ -280,10 +263,6 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         data["context_percentages"] = [0.0]
         data["min_context"] = 0
         resolved.setdefault("training", {})["validation_context_percentages"] = [0.0]
-    # task_axis used to be the public name for the grouping/splitting method.
-    # Do not propagate it into newly saved configs, but accept it above so old
-    # experiment YAML files continue to work.
-    data.pop("task_axis", None)
     data.setdefault("processor", spec["processor"])
     if "yield_column" in spec:
         data.setdefault("yield_column", spec["yield_column"])
@@ -298,10 +277,9 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         list(spec["categorical_conditions"]),
     )
     data.setdefault("continuous_conditions", list(spec["continuous_conditions"]))
-    data.setdefault("task_fields", list(axis_spec.get("task_fields", spec["task_fields"])))
     data.setdefault(
         "task_core_strategy",
-        axis_spec.get("task_core_strategy", spec.get("task_core_strategy", "reaction")),
+        spec.get("task_core_strategy", "reaction"),
     )
     if "context_percentages" not in data and "context_ratios" in data:
         data["context_percentages"] = [
@@ -339,7 +317,7 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         paths.setdefault("reagent_dictionary", str(spec["reagent_dictionary"]))
     data_root = Path(paths.get("data_root", PROJECT_DIR / "data"))
     paths["data_root"] = str(data_root if data_root.is_absolute() else PROJECT_DIR / data_root)
-    from src.data.splits import split_directory
+    from src.data.splits import artifact_stages, split_directory
     previous_split_id = data.get("split_id", split_method)
     artifact_dir = split_directory(resolved)
     dataset_dir = Path(paths["data_root"]) / dataset
@@ -365,15 +343,27 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     # Recompute derived paths even for saved configs using the former layout.
     paths["embedding_caches"] = {
         name: str(artifact_dir / method / f"{name}.pt")
-        for name in SPLIT_NAMES
+        for name in artifact_stages(resolved)
     }
     paths["split_csvs"] = {
         name: str(artifact_dir / f"{name}.csv")
-        for name in SPLIT_NAMES
+        for name in artifact_stages(resolved)
     }
     resolved.setdefault("evaluation", {}).setdefault(
         "checkpoint", str(Path(paths["checkpoint_dir"]) / "best.ckpt")
     )
+    if "experiment_name" in resolved:
+        from src.util.artifacts import validate_experiment_name, versioned_name
+        experiment = validate_experiment_name(resolved["experiment_name"])
+        paths.setdefault("split_output_dir", paths["output_dir"])
+        if paths.get("run_version") != experiment:
+            paths["output_dir"] = str(Path(paths["split_output_dir"]) / experiment)
+            paths["experiment_dir"] = paths["output_dir"]
+        checkpoint_dir = Path(paths["checkpoint_dir"])
+        defaults = {None, str(checkpoint_dir / "best.ckpt"),
+                    str(checkpoint_dir / versioned_name("best.ckpt", paths.get("run_version", "")))}
+        if resolved["evaluation"]["checkpoint"] in defaults:
+            resolved["evaluation"]["checkpoint"] = str(checkpoint_dir / versioned_name("best.ckpt", experiment))
 
     return resolved
 
@@ -607,7 +597,7 @@ def _parse_continuous_condition(value: Any) -> float:
 
 
 def _prepare_reaxys_multicondi_yield(frame: pd.DataFrame) -> pd.DataFrame:
-    """Prepare the merged Reaxys data for row- or reaction-task splitting."""
+    """Prepare the merged Reaxys data for random or reaction-based OOD splitting."""
     required = {
         "reaction": "can_rxn_smiles",
         "reagent": "new_reagent_smi",
@@ -865,29 +855,15 @@ def infer_reaction_cores(frame: pd.DataFrame) -> Dict[str, str]:
 
 
 def resolve_split_ratios(config: Mapping[str, Any]) -> Tuple[List[float], List[float]]:
-    """Return requested and effective train/val/test ratios.
-
-    With a zero validation ratio, train/test are first split using their stated
-    ratios. Validation is then an overlapping random 10% subset of train: train
-    stays at 70% for ``[0.7, 0.0, 0.3]``, while the reported nominal ratios are
-    ``[0.7, 0.07, 0.3]`` and intentionally sum to 1.07.
-    """
-    if config["data"].get("predefined_split", False):
+    """New random splits are disjoint; preserve old prepared memberships on read."""
+    data = config["data"]
+    if data.get("predefined_split", False) or data["split_method"] == "ood":
         return [], []
-    requested = [float(value) for value in config["data"]["split_ratios"]]
-    if (
-        len(requested) != 3
-        or any(value < 0.0 for value in requested)
-    ):
-        raise ValueError(
-            "data.split_ratios must contain three non-negative train/val/test ratios"
-        )
-    if not np.isclose(sum(requested), 1.0):
-        raise ValueError("data.split_ratios must sum to 1 before the validation fallback")
-    if requested[0] <= 0.0 or requested[2] <= 0.0:
-        raise ValueError("data.split_ratios must allocate a positive proportion to train and test")
+    from src.data.splits import split_ratio_name
+    split_ratio_name(config)  # Validate types, finite values and allocation.
+    requested = [float(value) for value in data["random_split_ratios"]]
     effective = list(requested)
-    if effective[1] == 0.0:
+    if data.get("legacy_validation_subset"):
         effective[1] = effective[0] * ZERO_VAL_TRAIN_SAMPLE_RATE
     return requested, effective
 
@@ -934,17 +910,44 @@ class SplitAssignment:
 
 
 def split_metadata(config: Mapping[str, Any], assignment: SplitAssignment) -> Dict[str, Any]:
-    """Expose the deliberate train/validation reuse when the val ratio is zero."""
-    fallback = (not config["data"].get("predefined_split", False)
-                and assignment.requested_ratios[1] == 0.0)
+    """Report whether validation is independent, absent, legacy, or aliases test."""
+    data = config["data"]
+    source = ("test" if data["split_method"] == "ood" else
+              "training_subset_10_percent" if data.get("legacy_validation_subset") else
+              "independent_split" if assignment.row_indices["val"] else "none")
     rows = {name: set(indices) for name, indices in assignment.row_indices.items()}
     return {
-        "validation_source": "training_subset_10_percent" if fallback else "independent_split",
-        "validation_sampling_unit": "row" if config["data"]["split_method"] == "random" else "task",
+        "validation_source": source,
+        "validation_sampling_unit": "row" if data["split_method"] == "random" else "task",
         "train_validation_overlap_rows": len(rows["train"] & rows["val"]),
         "train_test_overlap_rows": len(rows["train"] & rows["test"]),
         "validation_test_overlap_rows": len(rows["val"] & rows["test"]),
     }
+
+
+def validate_split_rows(config, indices, count):
+    """Check physical train/test isolation and the declared validation policy."""
+    if set(indices) != set(SPLIT_NAMES) or any(
+        not isinstance(rows, list) or len(set(rows)) != len(rows)
+        or any(type(i) is not int or not 0 <= i < count for i in rows)
+        for rows in indices.values()
+    ):
+        raise ValueError("Invalid split row indices")
+    groups = {name: set(rows) for name, rows in indices.items()}
+    if (not groups["train"] or not groups["test"]
+            or set.union(*groups.values()) != set(range(count))
+            or groups["train"] & groups["test"]):
+        raise ValueError("Split violates train/validation/test membership rules")
+    if config["data"]["split_method"] == "ood":
+        valid = indices["val"] == indices["test"]
+    elif config["data"].get("legacy_validation_subset"):
+        valid = bool(groups["val"]) and groups["val"] <= groups["train"]
+    else:
+        requested, _ = resolve_split_ratios(config)
+        valid = (not groups["train"] & groups["val"]
+                 and (bool(groups["val"]) if not requested or requested[1] else not groups["val"]))
+    if not valid or (config["data"]["split_method"] != "ood" and groups["val"] & groups["test"]):
+        raise ValueError("Split violates train/validation/test membership rules")
 
 
 def create_data_split(frame: pd.DataFrame, config: Mapping[str, Any]) -> SplitAssignment:
@@ -952,21 +955,10 @@ def create_data_split(frame: pd.DataFrame, config: Mapping[str, Any]) -> SplitAs
     from src.data.splits import saved_split_rows
     saved = saved_split_rows(config, frame_fingerprint(frame))
     if saved is not None:
-        if set(saved) != set(SPLIT_NAMES) or any(
-            not isinstance(rows, list) or not rows or any(
-                not isinstance(index, int) or not 0 <= index < len(frame) for index in rows
-            ) or len(rows) != len(set(rows)) for rows in saved.values()
-        ):
-            raise ValueError("Saved split contains invalid row indices")
+        validate_split_rows(config, saved, len(frame))
         requested, effective = resolve_split_ratios(config)
         if config["data"].get("predefined_split"):
             requested = effective = [len(saved[name]) / len(frame) for name in SPLIT_NAMES]
-        groups = {name: set(rows) for name, rows in saved.items()}
-        fallback = not config["data"].get("predefined_split") and requested[1] == 0
-        if (set.union(*groups.values()) != set(range(len(frame)))
-                or groups["train"] & groups["test"] or groups["val"] & groups["test"]
-                or (not groups["val"] <= groups["train"] if fallback else bool(groups["train"] & groups["val"]))):
-            raise ValueError("Saved split violates train/validation/test membership rules")
         tasks = {name: sorted(frame.iloc[rows].task_id.unique()) for name, rows in saved.items()}
         return SplitAssignment(saved, tasks, requested, effective)
     if config["data"].get("predefined_split", False):
@@ -996,43 +988,17 @@ def create_data_split(frame: pd.DataFrame, config: Mapping[str, Any]) -> SplitAs
     requested, effective = resolve_split_ratios(config)
     split_method = str(config["data"]["split_method"])
     seed = int(config["seed"])
-    use_train_subset_for_validation = requested[1] == 0.0
-
     if split_method == "random":
         row_indices = _partition_indices(len(frame), requested, seed)
-        if use_train_subset_for_validation:
-            train_indices = row_indices["train"]
-            validation_count = max(
-                1,
-                int(round(len(train_indices) * ZERO_VAL_TRAIN_SAMPLE_RATE)),
-            )
-            permutation = np.random.default_rng(seed + 1).permutation(len(train_indices))
-            row_indices["val"] = [
-                train_indices[index] for index in permutation[:validation_count]
-            ]
     else:
-        task_ids = sorted(frame["task_id"].unique())
-        task_positions = _partition_indices(len(task_ids), requested, seed)
-        tasks_by_split = {
-            name: {task_ids[index] for index in task_positions[name]}
-            for name in SPLIT_NAMES
-        }
-        if use_train_subset_for_validation:
-            train_tasks = sorted(tasks_by_split["train"])
-            validation_count = max(
-                1,
-                int(round(len(train_tasks) * ZERO_VAL_TRAIN_SAMPLE_RATE)),
-            )
-            permutation = np.random.default_rng(seed + 1).permutation(len(train_tasks))
-            tasks_by_split["val"] = {
-                train_tasks[index] for index in permutation[:validation_count]
-            }
+        from src.data.ood import ood_test_mask
+        test_mask = ood_test_mask(frame, config)
         row_indices = {
-            name: np.flatnonzero(frame["task_id"].isin(tasks_by_split[name]).to_numpy())
-            .astype(int)
-            .tolist()
-            for name in SPLIT_NAMES
+            "train": np.flatnonzero(~test_mask).astype(int).tolist(),
+            "test": np.flatnonzero(test_mask).astype(int).tolist(),
         }
+        row_indices["val"] = list(row_indices["test"])
+    validate_split_rows(config, row_indices, len(frame))
 
     split_task_ids = {
         name: sorted(frame.iloc[indices]["task_id"].unique())
@@ -1228,23 +1194,7 @@ def load_split_embedding_caches(
         embeddings_by_split[name] = embeddings
         row_indices[name] = indices
 
-    requested_ratios, _ = resolve_split_ratios(config)
-    if not config["data"].get("predefined_split", False) and requested_ratios[1] == 0.0:
-        train_rows = set(row_indices["train"])
-        val_rows = set(row_indices["val"])
-        test_rows = set(row_indices["test"])
-        if (
-            not val_rows.issubset(train_rows)
-            or train_rows.intersection(test_rows)
-            or train_rows.union(test_rows) != set(range(len(frame)))
-        ):
-            raise ValueError(
-                "RXNFP split caches must cover all rows with validation as a subset of train"
-            )
-    else:
-        counts = Counter(index for indices in row_indices.values() for index in indices)
-        if counts != Counter(range(len(frame))):
-            raise ValueError("RXNFP split caches do not partition the current data rows exactly once")
+    validate_split_rows(config, row_indices, len(frame))
     return embeddings_by_split, row_indices
 
 
@@ -1334,7 +1284,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
                 valid = set(sizes[sizes >= minimum].index)
                 filtered[name] = [i for i in indices if frame.at[i, "task_id"] in valid]
             row_indices = filtered
-            if any(not indices for indices in row_indices.values()):
+            if any(not row_indices[name] for name in ("train", "test")):
                 raise ValueError(f"A prepared stage has no tasks with min_task_size={minimum}; lower data.min_task_size")
             assignment = SplitAssignment(row_indices,
                 {name: sorted(frame.iloc[indices].task_id.unique()) for name, indices in row_indices.items()},
@@ -1566,6 +1516,8 @@ class ReactionTaskDataModule(pl.LightningDataModule):
         return {
             "dataset": self.config["data"]["dataset"],
             "split_method": self.config["data"]["split_method"],
+            "ood_type": self.config["data"].get("ood_type") if not global_task else None,
+            "ood_tag": self.config["data"].get("ood_tag") if not global_task else None,
             "split_id": self.config["data"]["split_id"],
             "split_group": self.config["data"].get("split_group"),
             "split_seed": int(self.config["data"].get("split_seed", self.config["seed"])),

@@ -661,7 +661,8 @@ def validate_checkpoint_config(payload, config):
     changed = []
     if saved.get("seed") != config.get("seed"):
         changed.append("seed (data split seed)")
-    for key in ("dataset", "split_method", "split_ratios", "task_fields", "min_task_size", "predefined_split",
+    for key in ("dataset", "split_method", "random_split_ratios", "ood_type", "ood_tag", "ood_values",
+                "task_fields", "min_task_size", "predefined_split",
                 "columns", "sheet_name", "processor", "task_core_strategy"):
         if saved["data"].get(key) != config["data"].get(key):
             changed.append(f"data.{key}")
@@ -676,7 +677,8 @@ def validate_checkpoint_config(payload, config):
 
 def audit_split(data, preprocessing):
     summary = data.summary()
-    for key in ("train_test_overlap_rows", "validation_test_overlap_rows"):
+    ood = data.config["data"]["split_method"] == "ood"
+    for key in (("train_test_overlap_rows",) if ood else ("train_test_overlap_rows", "validation_test_overlap_rows")):
         if summary.get(key, 0):
             raise ValueError(f"Data isolation failed: {key}={summary[key]}")
     raw = data.frame.set_index("source_row", verify_integrity=True)
@@ -684,12 +686,12 @@ def audit_split(data, preprocessing):
     identities = {}
     for split, items in tasks.items():
         identities[split] = {(t["task_id"], cid) for t in items for cid in build_pool(t, preprocessing, raw).condition_id}
-    for split in ("train", "val"):
+    for split in (("train",) if ood else ("train", "val")):
         overlap = identities[split] & identities["test"]
         if overlap:
             raise ValueError(f"Data isolation failed: {len(overlap)} identical reaction/condition identities in {split} and test (possibly replicates)")
     return tasks["test"], raw, {**summary, "train_test_condition_overlap": 0,
-                               "validation_test_condition_overlap": 0,
+                               "validation_test_condition_overlap": len(identities["val"] & identities["test"]),
                                "test_reaction_systems": len(tasks["test"]),
                                "train_test_reaction_overlap": len({t["task_id"] for t in tasks["train"]} & {t["task_id"] for t in tasks["test"]})}
 

@@ -1,4 +1,4 @@
-"""Prepare numbered splits and RXNFP, DRFP and role-aware Morgan features."""
+"""Prepare random or tagged OOD splits and three reaction representations."""
 from __future__ import annotations
 
 import argparse
@@ -60,19 +60,25 @@ def prepare_datasets(config, *, rebuild_features=False):
         raise ValueError("data.dataset must be a dataset name or a nonempty list of dataset names")
     if not isinstance(methods, list) or not methods or not all(isinstance(name, str) for name in methods):
         raise ValueError("data.split_method must be a method name or a nonempty list of method names")
-    ratios = config["data"].get("split_ratios", [.7, .15, .15])
-    if not isinstance(ratios, list) or not ratios:
-        raise ValueError("data.split_ratios must be one [train, val, test] triple or a list of triples")
-    ratio_sets = [ratios] if not isinstance(ratios[0], list) else ratios
+    if "split_ratios" in config["data"]:
+        raise ValueError("Rename data.split_ratios to data.random_split_ratios")
+    if any(method not in {"random", "ood"} for method in methods):
+        raise ValueError("data.split_method must be random, ood, or [random, ood]")
+    requested_ratios = config["data"].get("random_split_ratios", [.7, .15, .15])
+    if "random" in methods and (not isinstance(requested_ratios, list) or not requested_ratios):
+        raise ValueError("data.random_split_ratios must be one [train, val, test] triple or a list of triples")
     summaries = []
     for name in names:
         shared_cache = {}
         for method in methods:
             source = None
+            ratio_sets = ([requested_ratios] if not isinstance(requested_ratios[0], list) else requested_ratios) if method == "random" else [None]
             for ratios in ratio_sets:
                 base = deepcopy(config)
                 base.setdefault("seed", 42)
-                base["data"].update(dataset=name, split_method=method, representation=METHODS[0], split_ratios=ratios)
+                base["data"].update(dataset=name, split_method=method, representation=METHODS[0])
+                if method == "random":
+                    base["data"]["random_split_ratios"] = ratios
                 # Keep every task; training can apply its own minimum task size later.
                 base["data"].setdefault("min_task_size", 1)
                 for current in preparation_split_configs(base):
@@ -94,8 +100,11 @@ def prepare_datasets(config, *, rebuild_features=False):
                     save_prepared_metadata(current, frame, resolved, continuous)
                     summary = {"dataset": current["data"]["dataset"], "split_id": current["data"]["split_id"],
                                "split_group": current["data"]["split_group"],
-                               "split_ratios": current["data"]["split_ratios"],
-                               "seed": int(current["seed"]), "data_dir": current["paths"]["split_dir"],
+                               "random_split_ratios": current["data"].get("random_split_ratios") if method == "random" else None,
+                               "ood_type": current["data"].get("ood_type") if method == "ood" else None,
+                               "ood_tag": current["data"].get("ood_tag") if method == "ood" else None,
+                               "seed": int(current["data"].get("split_seed", current["seed"])),
+                               "data_dir": current["paths"]["split_dir"],
                                "rows": {stage: len(rows) for stage, rows in assignment.row_indices.items()},
                                "representations": list(METHODS)}
                     summaries.append(summary)
