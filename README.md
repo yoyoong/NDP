@@ -135,6 +135,8 @@ python -m benchmark.yield_prediction_benchmark --model alignreact --mode train-e
 
 统一入口直接读取 `--split-json`，每种比例一个 JSON，例如 `benchmark/data/Buchwald-Hartwig_Ahneman/split_70_30_random_5.json` 包含 5 次 70/30 随机划分，六个文件共 30 次。JSON 共享记录原始数据来源和比例，`splits` 列表保存各次划分的零基索引、随机种子及校验值，所有模型使用同一格式。输入一个文件即可执行其中全部 5 次，支持多个文件和 `--runs` 筛选。对于 YieldBERT，每个划分从官方 MLM 预训练 BERT 独立微调 10 轮，再评估测试集，不使用测试集选择模型。权重保存在 `benchmark/models/yieldbert/checkpoints/random_splits/<run>/`；`--mode evaluate` 可重新评估匹配该划分的已训练权重。六种比例分别汇总 5 次 R2/MAE/RMSE 的均值与标准差；MAE/RMSE 单位为百分点。详见 [YieldBERT 说明](benchmark/models/yieldbert/README.md)。
 
+六个外部模型也可通过同一 `--split-json` 参数读取 NDP 已准备的 OOD 划分，例如 `data/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_Br/split.json`。接口核对 CSV 校验值与原实验行，沿用 NDP 的训练/测试成员及标签，并转换为各模型支持的官方 BH 反应表示；无需读取 NDP 的特征张量。OOD 的 `val=test` 别名会记录在元数据中，训练只使用训练行，按固定轮次评估。六个模型的 OOD 命令见 [benchmark 说明](benchmark/README.md#ndp-ood-training-and-evaluation)。
+
 推荐入口支持 `python src/recommend.py` 和 `python -m src.recommend` 两种方式。数据准备入口为 `python -m src.data.prepare_data --config configs/data.yaml`，也支持直接运行 `python src/data/prepare_data.py`；`python -m src.data.dataset` 转发到同一准备流程。数据文件使用下文的统一目录规则。下文提及的旧诊断工具和 `docs/` 补充文档未包含在当前目录中。
 
 ## 两种模式
@@ -420,10 +422,10 @@ random 评估默认写入运行输出目录下的 `general_yield_prediction/<tes
 | predictions.csv | 全部评估行的真实值、预测均值、标准差、区间及重复数；无空的任务/Context 列 | 按任务和 Context 档位保存相同预测信息 |
 | metrics.csv | 所有评估行的单行总体指标 | 不生成 |
 | metrics_by_task.csv | 不生成 | 合并重复预测后的逐任务、逐 Context 指标 |
-| metrics_summary.csv | 不生成 | 每个 Context 档位对任务等权求均值；`*_std` 是任务间总体标准差（ddof=0），不是置信区间 |
+| metrics_summary.csv | 不生成 | 每个 Context 档位合并全部任务的测试行，统一计算 R²、MAE、RMSE 及不确定性指标；不再输出任务间 `*_std` |
 | contexts.csv | 不生成 | 每次重复实际观测的实验行号、条件和产率 |
 | evaluation_metadata.json | 检查点哈希、配置、采样及聚合口径 | 另外记录 Context 档位和临时微调参数 |
-| predicted_vs_true.png / .pdf | 一张整体真实值—预测值图 | 每行一个任务、每列一个 Context 档位；每八个任务分页 |
+| predicted_vs_true.png / .pdf | 一张整体真实值—预测值图 | 每行一个任务、每列一个 Context 档位；每八个任务分页，最后一页末行追加全部测试目标的汇总散点及整体 R²、MAE、RMSE |
 | Context 对比图 | 不生成 | context_size_vs_r2、context_size_vs_error、uncertainty_vs_context_size，各保存 PNG/PDF；仅一个档位时省略曲线 |
 
 两类预测均先按任务、Context 和实验 row_id 合并各次重复的预测样本，再计算 R²、MAE、RMSE 及不确定性指标，不把逐次 R² 的均值当作主结果。`--repeats` 覆盖 evaluation.repeats。普通预测始终使用空 Context、关闭微调；少样本预测默认使用检查点的 validation Context 档位，也可用 `--context-percentages` 覆盖。支持单独评估 0% Context 基线；正比例需要检查点启用 Context。同一次重复的各档位共用最大 Context 的补集作为 Target，预测时不读取 Target 标签。
@@ -464,7 +466,7 @@ tests/ablate.py 对 features、model、diffusion 和 training 做单因素筛选
 
 主指标是在 validation 上，将每个实验的可用重复预测先平均，再分别计算各底物任务、各 Context 档位的 R²，最后对任务和六档 Context 等权平均。档位为 [0, 1.25, 2.5, 5, 10, 20]，包含零 Context。Pooled R² 不参与选型。各方案固定相同的数据划分和 Context 种子；只在配置锁定后评价 test。
 
-training.seed 可独立控制训练初始化和随机状态，不改变用于数据划分的顶层 seed。training.validation_aggregation: predictions 使普通 train.py 的验证也采用先合并重复预测再评分的口径；不配置时保留原先的逐次指标均值。
+training.seed 可独立控制训练初始化和随机状态，不改变用于数据划分的顶层 seed。普通 train.py 的 val/r2 会在每个 Context 档位合并全部验证任务的实验行，统一计算 R²，不再平均任务 R²；多个 Context 档位的整体 R² 再等权平均。training.validation_aggregation 默认为 predictions，先按实验行合并重复预测，与独立评估一致；显式设置 metrics 时，先计算每次重复的整体 R²，再平均重复分数。进度条、早停、最佳检查点及 best_validation_r2 均使用这一口径。续训旧口径检查点时重置历史最佳分数和早停计数，从续训后的验证重新选择；历史检查点不会自动按新口径重新选型。
 
 本次共比较 37 种训练配置，并对入选检查点增加 30 组采样/微调设置，完整验证排行榜包含 53 个候选（含历史参考和关闭微调对照）。最佳验证集平均 R² 为 0.6386，采用 DRFP-2048、hidden=128、5 层去噪器、cosine/x0、100 个扩散时间步、训练 Context 上限 16，以及推理时 2 步反向采样。公共 OOD 模板已更新；全局权重、冻结的选型记录及逐项结果见：
 

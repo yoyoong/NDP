@@ -1,7 +1,7 @@
 """Benchmark yield predictors with shared index splits and R2/MAE/RMSE outputs.
 
-Pass one or more ratio JSONs with --split-json and initialization assets with
---checkpoint. Every repetition in each JSON is trained and scored independently.
+Pass benchmark ratio JSONs or NDP prepared split.json files with --split-json,
+and initialization assets with --checkpoint. Each split is trained independently.
 """
 from __future__ import annotations
 
@@ -53,8 +53,13 @@ def evaluate_run(run, args, device):
         raise ValueError("The predictor must return one finite yield per reaction")
     prediction = np.clip(raw, 0, 100) if args.clip else raw
     scores = point_regression_metrics(target.labels, prediction)
+    definition = spec["definition"]
+    validation = definition.get("validation_source", "independent_split" if len(stages["val"].labels) else "none")
     row = {"model": run["model"], "run": run["name"], "split": args.split,
-           "ratio": spec["ratio"], "repeat": spec.get("repeat"), "split_seed": spec["definition"]["seed"],
+           "dataset": definition.get("dataset"), "split_method": definition.get("split_method", "random"),
+           "ood_type": definition.get("ood_type"), "ood_tag": definition.get("ood_tag"),
+           "validation_source": validation,
+           "ratio": spec["ratio"], "repeat": spec.get("repeat"), "split_seed": definition["seed"],
            "mode": args.mode, "n_train": len(train.labels), "n_evaluated": len(target.labels),
            "yield_units": "percent", **scores}
     output.mkdir(parents=True, exist_ok=True)
@@ -62,6 +67,8 @@ def evaluate_run(run, args, device):
                                 "row_id": target.frame["row_id"] if "row_id" in target.frame else np.arange(len(raw)),
                                 "reaction_smiles": target.reactions, "true_yield": target.labels,
                                 "predicted_yield": prediction, "unclipped_yield": raw})
+    if "source_row" in target.frame:
+        predictions["source_row"] = target.frame["source_row"].to_numpy()
     predictions.to_csv(output / "predictions.csv", index=False)
     write_json(output / "metrics.json", row)
     write_json(output / "metadata.json", {
@@ -69,6 +76,8 @@ def evaluate_run(run, args, device):
         "checkpoint_sha256": predictor.checkpoint_sha256,
         "split_json": str(split_path.resolve()), "split_json_sha256": sha256(split_path),
         "split_identity": spec["identity"], "source": spec["definition"]["source"],
+        "ndp_split_identity": definition.get("ndp_split_identity"),
+        "row_indices_sha256": definition.get("row_indices_sha256"),
         "input_yield_units": target.yield_units,
         "clip_predictions": args.clip, "prediction_bounds": [0, 100] if args.clip else None,
         "device": device, "batch_size": args.batch_size, "adapter": predictor.metadata,
@@ -85,7 +94,7 @@ def main(argv=None):
                         help="Initialization assets (YieldBERT/T5Chem/ReaMVP/HiCLR pretrained weights, AlignReact condition GIN or UA-GNN config), "
                              "or trained weights for evaluate; accepts {run}")
     parser.add_argument("--split-json", nargs="+", required=True,
-                        help="One or more ratio JSONs; evaluate every random split contained in each file")
+                        help="Benchmark ratio JSONs or NDP prepared split.json files, including OOD splits")
     parser.add_argument("--mode", choices=["train-eval", "evaluate"], default="train-eval")
     parser.add_argument("--runs", nargs="+", help="Selected split run names only")
     parser.add_argument("--split", choices=["train", "val", "test"], default="test")
@@ -100,8 +109,8 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=42, help="Model training seed; split seeds are in the JSON files")
     parser.add_argument("--cpu-threads", type=int, default=4)
     parser.add_argument("--clip", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--output-dir", help="Default: outputs/benchmark/yield_prediction/<model>")
-    parser.add_argument("--checkpoint-dir", help="Training destination; default: benchmark/models/<model>/checkpoints/random_splits")
+    parser.add_argument("--output-dir", help="Default: outputs/benchmark/yield_prediction/<model> (OOD adds /ood)")
+    parser.add_argument("--checkpoint-dir", help="Training destination; default: benchmark/models/<model>/checkpoints/random_splits or ood_splits")
     devices = parser.add_mutually_exclusive_group()
     devices.add_argument("--gpu", help="CUDA visibility, set before importing PyTorch")
     devices.add_argument("--cpu", action="store_true")
@@ -134,8 +143,11 @@ def main(argv=None):
     if args.gpu is not None and not torch.cuda.is_available():
         raise RuntimeError("--gpu was requested but CUDA is unavailable; use --cpu")
     device = "cuda:0" if not args.cpu and torch.cuda.is_available() else "cpu"
-    args.output_dir = args.output_dir or str(ROOT / "outputs/benchmark/yield_prediction" / args.model)
-    args.checkpoint_dir = args.checkpoint_dir or str(ROOT / "benchmark/models" / args.model / "checkpoints/random_splits")
+    ood_only = all(run.get("split_method") == "ood" for run in runs)
+    default_output = ROOT / "outputs/benchmark/yield_prediction" / args.model
+    args.output_dir = args.output_dir or str(default_output / "ood" if ood_only else default_output)
+    args.checkpoint_dir = args.checkpoint_dir or str(ROOT / "benchmark/models" / args.model / "checkpoints" /
+                                                    ("ood_splits" if ood_only else "random_splits"))
     output = local_path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -152,7 +164,7 @@ def main(argv=None):
         except importlib.metadata.PackageNotFoundError:
             versions[name] = None
     write_json(output / "metrics.json", {"runs": rows, "summary": summary,
-        "aggregation": "macro mean and population standard deviation (ddof=0), separately for each ratio",
+        "aggregation": "macro mean and population standard deviation (ddof=0), separately per dataset, ratio and OOD definition",
         "yield_units": "percent", "versions": versions})
     print(pd.DataFrame(summary).to_string(index=False), flush=True)
     print(f"Saved results: {output}", flush=True)

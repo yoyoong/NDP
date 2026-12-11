@@ -1,5 +1,5 @@
-# Yield diffusion with explicit OOD splits.
-seed: 42
+# Yield diffusion with explicit OOD splits.seed: 42
+seed: 2026
 logging:
   wandb:
     enabled: false
@@ -9,10 +9,10 @@ logging:
 
 experiment_name: drfp.context_0
 data:
-  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_I
+  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/OOD_split_reactants/Nonpyridyl
   representation: drfp # rxnfp/drfp/role_aware_morgan
   min_task_size: 10
-  use_context: true
+  use_context: false
   context_percentages: [0] # [0, 1.25, 2.5, 5, 10, 20]
   min_context: 1
   train_only_categorical_vocab: true
@@ -45,9 +45,9 @@ training:
   patience: null
   log_every_n_steps: 1
   enable_progress_bar: true
-  lr: 0.0001
+  lr: 0.00001
   weight_decay: 0.0001
-  ema_decay: 0.995
+  ema_decay: 0
   max_target_points: 384
   max_context_points: 16
   task_batch_size: 1
@@ -68,7 +68,7 @@ training:
   task_shift_std: 0.0
 
 evaluation:
-  finetune: true
+  finetune: false
   finetune_steps: 100
   finetune_lr: 0.001
   finetune_prior_strength: 0.001
@@ -76,8 +76,8 @@ evaluation:
   cuda_visible_devices: '2'
   repeats: 5
   num_samples: 32
-  sample_batch_size: 8
-  query_batch_size: 128
+  sample_batch_size: 32
+  query_batch_size: 512
   sampling_steps: 2
   device: auto
   interval_level: 0.95

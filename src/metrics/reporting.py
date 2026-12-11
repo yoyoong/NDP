@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .regression import regression_metrics_from_summary
+from .regression import point_regression_metrics, regression_metrics_from_summary
 
 METRICS = ("r2", "mae", "rmse", "gaussian_nll", "interval_coverage",
            "mean_interval_width", "mean_predictive_std")
@@ -150,7 +150,11 @@ def aggregate_task_predictions(task, rows, interval_level, variance_floor):
 
 
 def write_yield_tables(predictions, by_task, contexts, output, *, fewshot, variance_floor=1e-4):
-    """Write pooled general metrics or task/Context reports without duplicate aliases."""
+    """Score all evaluated rows together, separately for each Context level.
+
+    Repeats have already been pooled per experimental row. Task scores remain
+    available in metrics_by_task.csv and do not enter the dataset-wide scores.
+    """
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     predictions = predictions.drop(columns=["predicted_yield", "std"], errors="ignore")
@@ -159,11 +163,14 @@ def write_yield_tables(predictions, by_task, contexts, output, *, fewshot, varia
         contexts.to_csv(output / "contexts.csv", index=False)
         by_task.to_csv(output / "metrics_by_task.csv", index=False)
         rows = []
-        for percentage, group in by_task.groupby("context_percentage", sort=True):
+        for percentage, group in predictions.groupby("context_percentage", sort=True):
+            scores = regression_metrics_from_summary(
+                group.true_yield, group.prediction_mean, group.prediction_std,
+                group.lower, group.upper, variance_floor,
+            )
             rows.append({"context_percentage": percentage, "n_tasks": group.task_id.nunique(),
-                         "target_points": int(group.target_points.sum()),
-                         **{name: float(group[name].mean()) for name in METRICS},
-                         **{f"{name}_std": float(group[name].std(ddof=0)) for name in METRICS}})
+                         "target_points": len(group),
+                         **{name: scores[name] for name in METRICS}})
         summary = pd.DataFrame(rows)
         summary.to_csv(output / "metrics_summary.csv", index=False)
     else:
@@ -205,7 +212,8 @@ def make_fewshot_yield_plots(predictions, metrics, output):
     """Arial-preferred, muted task colors and publication prediction exports.
 
     Keep every Context level for a task on one row, expanding the figure width
-    to fit all columns. Paginate across tasks, with at most eight rows per page.
+    to fit all columns. Paginate across tasks, with at most eight tasks per page.
+    Append a pooled scatter row for all evaluated targets on the final page.
     All styling is local to this call rather than changing other plotting code.
     """
     import matplotlib
@@ -225,7 +233,8 @@ def make_fewshot_yield_plots(predictions, metrics, output):
     with plt.rc_context(_publication_style()):
         for page, page_start in enumerate(range(0, len(tasks), tasks_per_page), start=1):
             page_tasks = tasks[page_start:page_start + tasks_per_page]
-            nrows = len(page_tasks)
+            final_page = page_start + tasks_per_page >= len(tasks)
+            nrows = len(page_tasks) + int(final_page)
             fig, axes = plt.subplots(
                 nrows, ncols, squeeze=False,
                 figsize=(2.5 * ncols, 2.9 * nrows), layout="constrained",
@@ -255,6 +264,26 @@ def make_fewshot_yield_plots(predictions, metrics, output):
                                               break_long_words=False, break_on_hyphens=False)
                         ax.set_title(f"{label}\nContext = {percentage:g}% (K = {int(scores.context_size.iloc[0])})")
                         ax.text(.05, .95, f"R² = {scores.r2.iloc[0]:.3f}\nMAE = {scores.mae.iloc[0]:.3f}",
+                                va="top", transform=ax.transAxes, fontsize=8,
+                                bbox=dict(facecolor="white", edgecolor="none", alpha=.85, pad=2))
+                if final_page:
+                    for index, percentage in enumerate(percentages):
+                        selected = predictions[predictions.context_percentage == percentage]
+                        if selected.empty:
+                            continue
+                        scores = point_regression_metrics(selected.true_yield, selected.prediction_mean)
+                        ax = axes[-1, index]
+                        ax.set_axis_on()
+                        ax.scatter(selected.true_yield, selected.prediction_mean,
+                                   s=10, alpha=.55, color=[task_colors[task_id] for task_id in selected.task_id],
+                                   linewidths=0, rasterized=True, zorder=2)
+                        ax.plot([0, 1], [0, 1], linestyle="--", color="#707070",
+                                linewidth=.9, zorder=1)
+                        ax.set(xlim=(0, 1), ylim=(0, 1), aspect="equal",
+                               xlabel="True yield", ylabel="Predicted yield",
+                               xticks=np.linspace(0, 1, 6), yticks=np.linspace(0, 1, 6))
+                        ax.set_title(f"All targets (n = {len(selected)})\nContext = {percentage:g}%")
+                        ax.text(.05, .95, f"R² = {scores['r2']:.3f}\nMAE = {scores['mae']:.3f}\nRMSE = {scores['rmse']:.3f}",
                                 va="top", transform=ax.transAxes, fontsize=8,
                                 bbox=dict(facecolor="white", edgecolor="none", alpha=.85, pad=2))
                 stem = "predicted_vs_true" if page == 1 else f"predicted_vs_true_page_{page}"

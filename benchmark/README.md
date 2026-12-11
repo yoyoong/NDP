@@ -33,6 +33,33 @@ Each file expands to all its repetitions; multiple files and `--runs` filtering
 are supported. There are no per-ratio folders, per-split CSVs or checkpoint paths
 in the JSON. Models share identical row indices through this format.
 
+The same argument also accepts NDP prepared `split.json` files, including OOD
+splits such as `data/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_Br/split.json`.
+The loader verifies sibling CSV checksums and reconstructs the exact saved row
+order using `prepared.row_metadata` and `row_indices`. It requires no NDP embedding
+files and does not open the external `definition.source_paths`. NDP CSV labels
+are fractions; benchmark scores use those same labels multiplied by 100,
+including the clipping performed during NDP data preparation.
+
+For BH, source row IDs, molecular roles and labels are checked against the shared
+workbook before constructing the existing frozen official reaction strings. This
+retains every model's input convention and graph-cache compatibility; the split
+files and CSVs are read-only. This bridge covers all six BH adapters; accepting
+other datasets' NDP manifests does not supply missing model-specific graph
+catalogs or input adapters.
+
+NDP OOD validation aliases the test set. This alias is preserved and reported as
+`validation_source: test`; training receives only train rows and uses the final
+fixed epoch, with no validation/test-based checkpoint selection. Each OOD tag is a
+separate run and summary group, for example `OOD_reactants_Halide_Br`, rather than
+a random-split repetition. The benchmark checkpoint identity additionally binds
+memberships, prepared CSV hashes and reaction representation; result metadata
+retains the original NDP identity as `ndp_split_identity`.
+
+For OOD-only inputs the default checkpoint root is
+`benchmark/models/<model>/checkpoints/ood_splits/` and the default result root is
+`outputs/benchmark/yield_prediction/<model>/ood/`. Explicit paths take precedence.
+
 Models expose `create_predictor(checkpoint, train_data, *, device, batch_size)` and
 `train_predictor(checkpoint, train_data, *, device, batch_size, output_dir, epochs,
 train_batch_size, learning_rate, seed, split_identity)`. The returned predictor has
@@ -77,3 +104,42 @@ condition GIN. Its reaction network starts from scratch for each split; all mode
 parameters are trained for 200 epochs, with batch size 128 and Adam learning rate
 5e-4. BH atom maps use the official reaction rules. Only label-free input graphs
 are cached; condition GIN forward passes retain per-reaction multiplicities.
+
+## NDP OOD training and evaluation
+
+Run in the `test` conda environment. Assets prepared for the BH random benchmarks
+are reused. These commands use a new destination each time the setup block is
+executed and run the `Halide_Br` OOD split:
+
+```bash
+conda activate test
+cd /home/hongyuyang_cluster/project/NDP
+NDP_ROOT=/home/hongyuyang_cluster/project/NDP
+BENCH_MODELS="$NDP_ROOT/benchmark/models"
+BENCH_SPLIT="$NDP_ROOT/data/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_Br/split.json"
+BENCH_OUTPUT="$NDP_ROOT/outputs/benchmark/yield_prediction"
+BENCH_GPU=0
+BENCH_RUN="ood_$(date +%Y%m%d_%H%M%S)"
+
+python -m benchmark.yield_prediction_benchmark --model yieldbert --mode train-eval --checkpoint "$BENCH_MODELS/yieldbert/pretrained/bert_pretrained" --split-json "$BENCH_SPLIT" --checkpoint-dir "$BENCH_MODELS/yieldbert/checkpoints/$BENCH_RUN" --output-dir "$BENCH_OUTPUT/yieldbert/$BENCH_RUN" --gpu "$BENCH_GPU"
+python -m benchmark.yield_prediction_benchmark --model ua_gnn --mode train-eval --checkpoint "$BENCH_MODELS/ua_gnn" --split-json "$BENCH_SPLIT" --checkpoint-dir "$BENCH_MODELS/ua_gnn/checkpoints/$BENCH_RUN" --output-dir "$BENCH_OUTPUT/ua_gnn/$BENCH_RUN" --gpu "$BENCH_GPU"
+python -m benchmark.yield_prediction_benchmark --model t5chem --mode train-eval --checkpoint "$BENCH_MODELS/t5chem/pretrained/simple" --split-json "$BENCH_SPLIT" --checkpoint-dir "$BENCH_MODELS/t5chem/checkpoints/$BENCH_RUN" --output-dir "$BENCH_OUTPUT/t5chem/$BENCH_RUN" --gpu "$BENCH_GPU"
+python -m benchmark.yield_prediction_benchmark --model reamvp --mode train-eval --checkpoint "$BENCH_MODELS/reamvp/pretrained/rnn_geo" --split-json "$BENCH_SPLIT" --checkpoint-dir "$BENCH_MODELS/reamvp/checkpoints/$BENCH_RUN" --output-dir "$BENCH_OUTPUT/reamvp/$BENCH_RUN" --gpu "$BENCH_GPU"
+python -m benchmark.yield_prediction_benchmark --model hiclr --mode train-eval --checkpoint "$BENCH_MODELS/hiclr/pretrained/hiclr" --split-json "$BENCH_SPLIT" --checkpoint-dir "$BENCH_MODELS/hiclr/checkpoints/$BENCH_RUN" --output-dir "$BENCH_OUTPUT/hiclr/$BENCH_RUN" --gpu "$BENCH_GPU"
+python -m benchmark.yield_prediction_benchmark --model alignreact --mode train-eval --checkpoint "$BENCH_MODELS/alignreact/pretrained/condition_gin" --split-json "$BENCH_SPLIT" --checkpoint-dir "$BENCH_MODELS/alignreact/checkpoints/$BENCH_RUN" --output-dir "$BENCH_OUTPUT/alignreact/$BENCH_RUN" --gpu "$BENCH_GPU"
+```
+
+To run all three halide holdouts, replace `--split-json "$BENCH_SPLIT"` with
+`--split-json "$NDP_ROOT"/data/buchwald_hartwig_ahneman/OOD_split_reactants/*/split.json`.
+Each input is trained independently. To reevaluate, use `--mode evaluate` and a
+checkpoint template such as
+`--checkpoint "$BENCH_MODELS/alignreact/checkpoints/$BENCH_RUN/{run}"` with the same
+split JSON. Random-split trained checkpoints cannot evaluate OOD splits because
+their split identities differ.
+
+Validation records are under `outputs/validation/ood_benchmark_tests.json`
+(58 tests passed; three optional DGL reference comparisons skipped) and
+`outputs/validation/ood_benchmark_training_smoke.json`. The latter records a real
+one-epoch UA-GNN run on all 2636 train / 1319 test rows of `Halide_Br`, with
+identical predictions after checkpoint reload. It verifies the pipeline and is
+not a substitute for the default 500-epoch UA-GNN benchmark.

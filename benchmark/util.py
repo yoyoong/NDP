@@ -6,6 +6,7 @@ entry point has configured CUDA visibility.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 from importlib import import_module
 import json
@@ -318,6 +319,8 @@ def _validate_index_split(spec, path):
 
 
 def _expand_index_splits(collection, path):
+    if collection.get("version") == 1 and "prepared" in collection:
+        return [_ndp_index_split(collection, Path(path))]
     if collection.get("version") == 1:
         spec = _validate_index_split(collection, path)
         spec.setdefault("name", f"{Path(path).parent.name}_{Path(path).stem}")
@@ -346,8 +349,72 @@ def _expand_index_splits(collection, path):
     return specs
 
 
+def _ndp_index_split(manifest, path):
+    """Adapt NDP's prepared manifest without rewriting it or changing membership."""
+    definition = manifest.get("definition")
+    prepared = manifest.get("prepared", {})
+    metadata = prepared.get("row_metadata", {})
+    columns, rows = metadata.get("columns"), metadata.get("data")
+    if (not isinstance(definition, dict) or manifest.get("identity") != definition_identity(definition)
+            or definition.get("split_method") not in {"random", "ood"}
+            or prepared.get("version") != 1 or not isinstance(columns, list)
+            or any(not isinstance(column, str) for column in columns) or len(set(columns)) != len(columns)
+            or not isinstance(rows, list) or len(rows) < 3
+            or any(not isinstance(row, list) or len(row) != len(columns) for row in rows)):
+        raise ValueError(f"Invalid NDP prepared split definition or row metadata: {path}")
+    n_rows = len(rows)
+    indices = manifest.get("row_indices", {})
+    if (set(indices) != {"train", "val", "test"}
+            or any(not isinstance(values, list) or any(type(i) is not int or not 0 <= i < n_rows for i in values)
+                   or len(set(values)) != len(values) for values in indices.values())
+            or len(indices["train"]) < 2 or len(indices["test"]) < 2):
+        raise ValueError(f"Invalid NDP split row indices: {path}")
+    train, val, test = (set(indices[stage]) for stage in ("train", "val", "test"))
+    method = definition["split_method"]
+    validation = "independent_split" if val else "none"
+    if val and method == "ood" and indices["val"] == indices["test"]:
+        validation = "test"
+    elif (val and method == "random" and val <= train
+          and isinstance(definition.get("split_ratios"), list) and len(definition["split_ratios"]) == 3
+          and definition["split_ratios"][1] == 0):
+        validation = "training_subset_10_percent"
+    if (train & test or (val & (train | test) and validation == "independent_split")
+            or train | val | test != set(range(n_rows))):
+        raise ValueError(f"NDP split indices overlap or do not cover the prepared rows: {path}")
+    stages = ["train", "test"] if validation in {"test", "training_subset_10_percent"} else [
+        stage for stage in ("train", "val", "test") if indices[stage]]
+    hashes = prepared.get("csv_sha256", {})
+    if any(not isinstance(hashes.get(stage), str) or len(hashes[stage]) != 64 for stage in stages):
+        raise ValueError(f"Missing NDP prepared CSV checksums: {path}")
+    source = {"format": "ndp_prepared", "path": ".", "yield_units": "fraction",
+              "csv_sha256": {stage: hashes[stage] for stage in stages},
+              "row_metadata_sha256": definition_identity(metadata),
+              "frame_fingerprint": manifest.get("frame_fingerprint"),
+              "reaction_representation": "prepared_components"}
+    if definition.get("dataset") == "buchwald_hartwig_ahneman":
+        if definition.get("processor") != "buchwald_ahneman":
+            raise ValueError(f"BH NDP splits require the buchwald_ahneman processor: {path}")
+        reference = dataset_directory() / "bh_smiles_reference.json"
+        workbook = dataset_directory() / "Dreher_and_Doyle_input_data.xlsx"
+        source.update(reaction_representation="official_buchwald_hartwig",
+                      reaction_reference=asset_path(reference, path.parent), reaction_reference_sha256=sha256(reference),
+                      benchmark_workbook=asset_path(workbook, path.parent), benchmark_workbook_sha256=sha256(workbook))
+    counts = [len(train), len(val) if validation == "independent_split" else 0, len(test)]
+    if method == "ood":
+        name = f"OOD_{definition['ood_type']}_{definition.get('ood_tag', path.parent.name)}"
+        ratio = name  # Distinct held-out chemistries are not random repetitions.
+    else:
+        name = f"{path.parent.parent.name}_{path.parent.name}"
+        ratio = f"{round(counts[0] / n_rows * 100):02d}_{round(counts[2] / n_rows * 100):02d}"
+    adapted = {**definition, "ndp_split_identity": manifest["identity"], "source": source,
+               "row_indices_sha256": definition_identity(indices),
+               "validation_source": validation, "split_ratios": [n / n_rows for n in counts]}
+    return {"version": 1, "name": name, "identity": definition_identity(adapted), "definition": adapted,
+            "n_rows": n_rows, "ratio": ratio, "row_indices": indices}
+
+
 def read_index_splits(path):
-    """Expand a ratio collection; legacy single-split JSONs remain readable."""
+    """Read benchmark collections, legacy splits and NDP prepared manifests."""
     return _expand_index_splits(read_json(path), Path(path).resolve())
 
 
@@ -363,6 +430,108 @@ def read_index_split(path, *, run_name=None):
     return specs[0]
 
 
+def _ndp_buchwald_reactions(frame, spec, path):
+    """Match NDP source rows and chemistry before using the frozen BH strings.
+
+    Prepared NDP labels remain authoritative, including their original clipping.
+    Source labels are checked for alignment and never substituted for them.
+    """
+    import numpy as np
+    import pandas as pd
+    from rdkit import Chem
+
+    source = spec["definition"]["source"]
+    workbook = (path.parent / source["benchmark_workbook"]).resolve()
+    reference_path = (path.parent / source["reaction_reference"]).resolve()
+    reference = read_json(reference_path)
+    if (sha256(workbook) != source["benchmark_workbook_sha256"]
+            or sha256(reference_path) != source["reaction_reference_sha256"]
+            or reference["source_workbook_sha256"] != sha256(workbook)):
+        raise ValueError("Shared BH workbook/reference changed during NDP split loading")
+    required = {"source_row", "reactants", "product", "catalyst", "ligand", "base", "additive", "yield"}
+    if not required <= set(frame):
+        raise ValueError(f"NDP BH rows lack required chemistry/source columns: {sorted(required - set(frame))}")
+    original = pd.read_excel(workbook, sheet_name=spec["definition"].get("sheet_name", "FullCV_01"))
+    positions = pd.to_numeric(frame["source_row"], errors="raise").to_numpy(dtype=np.float64)
+    if (not np.isfinite(positions).all() or np.any(positions != np.floor(positions))
+            or np.any(positions < 0) or np.any(positions >= len(original)) or len(set(positions)) != len(positions)):
+        raise ValueError(f"Invalid NDP BH source_row alignment: {path}")
+    expected = original.iloc[positions.astype(np.int64)].reset_index(drop=True)
+
+    @lru_cache(maxsize=None)
+    def molecules(text):
+        result = []
+        for piece in str(text).strip().split("."):
+            mol = Chem.MolFromSmiles(piece)
+            if mol is None:
+                raise ValueError(f"Invalid molecule in NDP BH chemistry: {piece}")
+            result.append(Chem.MolToSmiles(mol, canonical=True))
+        return tuple(sorted(result))
+
+    # NDP preserves the raw fixed precatalyst; upstream RXNFP uses its older
+    # RDKit representation. Both are explicitly known BH input conventions.
+    catalysts = {molecules(reference["catalyst"]),
+                 molecules("O=S(=O)(O[Pd]1~[NH2]C2C=CC=CC=2C2C=CC=CC1=2)C(F)(F)F")}
+    missing = {"", "__NONE__", "nan", "None"}
+    for column in ("reagent", "solvent", "agents"):
+        if column in frame and any(str(value).strip() not in missing for value in frame[column]):
+            raise ValueError(f"NDP BH has additional {column} molecules outside the official input convention")
+    reactions = build_official_reactions(expected, reference)
+    for index, (row, raw, reaction) in enumerate(zip(frame.to_dict("records"), expected.to_dict("records"), reactions)):
+        aryl, amine = reaction.split(">>")[0].split(".")[:2]
+        aligned = (molecules(row["reactants"]) == molecules(aryl + "." + amine)
+                   and molecules(row["product"]) == molecules(reaction.split(">>")[1])
+                   and molecules(row["catalyst"]) in catalysts
+                   and all(molecules(row[key]) == molecules(raw[column]) for key, column in
+                           (("ligand", "Ligand"), ("base", "Base"), ("additive", "Additive"))))
+        if not aligned:
+            raise ValueError(f"NDP BH chemistry differs from its source_row at prepared row {index}: {path}")
+    labels = pd.to_numeric(frame["yield"], errors="raise").to_numpy(dtype=np.float64) * 100
+    if not np.allclose(labels, np.clip(expected["Output"].to_numpy(), 0, 100), rtol=0, atol=1e-7):
+        raise ValueError(f"NDP BH yield labels differ from their source_row alignment: {path}")
+    return reactions
+
+
+def _load_ndp_index_data(spec, path, *, yield_units, label_column, reaction_column, condition_columns):
+    import numpy as np
+    import pandas as pd
+
+    if yield_units not in {None, "fraction"}:
+        raise ValueError("NDP prepared CSV yields are fractions; omit --yield-units or use fraction")
+    source = spec["definition"]["source"]
+    manifest = read_json(path)
+    metadata = manifest["prepared"]["row_metadata"]
+    if definition_identity(metadata) != source["row_metadata_sha256"]:
+        raise ValueError(f"NDP row metadata changed while reading the split: {path}")
+    tables = []
+    for stage, expected_hash in source["csv_sha256"].items():
+        csv = path.parent / f"{stage}.csv"
+        if sha256(csv) != expected_hash:
+            raise ValueError(f"NDP prepared CSV checksum does not match the split: {csv}")
+        table = pd.read_csv(csv, keep_default_na=False)
+        if (len(table) != len(spec["row_indices"][stage])
+                or not {"reactants", "product", "yield"} <= set(table)
+                or (tables and list(table.columns) != list(tables[0].columns))):
+            raise ValueError(f"NDP prepared CSV row count or columns are invalid: {csv}")
+        table.index = spec["row_indices"][stage]
+        tables.append(table)
+    table = pd.concat(tables).sort_index()
+    # Build reactions from the exported molecular roles, not the internal
+    # metadata's condition-free `reaction`/`reaction_core` strings.
+    data = yield_data_from_frame(table, path, yield_units="fraction", label_column=label_column,
+                                 reaction_column=reaction_column, condition_columns=condition_columns)
+    frame = pd.DataFrame(metadata["data"], columns=metadata["columns"])
+    frame = pd.concat([frame.drop(columns=table.columns, errors="ignore"), table], axis=1)
+    frame["row_id"] = np.arange(len(frame))
+    if source["reaction_representation"] == "official_buchwald_hartwig":
+        data.reactions = _ndp_buchwald_reactions(frame, spec, path)
+    frame["reaction_smiles"] = data.reactions
+    stages = {stage: YieldData(path, frame.iloc[rows].reset_index(drop=True),
+                              [data.reactions[i] for i in rows], data.labels[rows], "fraction")
+              for stage, rows in spec["row_indices"].items()}
+    return spec, stages
+
+
 def load_index_data(path, *, run_name=None, yield_units=None, label_column="yield", reaction_column=None,
                     condition_columns=CONDITION_COLUMNS):
     """Read a shared source once per run and select train/val/test by iloc indices."""
@@ -372,6 +541,9 @@ def load_index_data(path, *, run_name=None, yield_units=None, label_column="yiel
     path = Path(path).resolve()
     spec = read_index_split(path, run_name=run_name)
     source = spec["definition"]["source"]
+    if source.get("format") == "ndp_prepared":
+        return _load_ndp_index_data(spec, path, yield_units=yield_units, label_column=label_column,
+                                    reaction_column=reaction_column, condition_columns=condition_columns)
     source_path = (path.parent / source["path"]).resolve()
     if sha256(source_path) != source["sha256"]:
         raise ValueError(f"Source checksum does not match the split: {source_path}")
@@ -415,7 +587,8 @@ def resolve_runs(*, split_json, model, checkpoint, selected=None):
             name = spec["name"]
             weights = str(checkpoint).format(run=name)
             result.append({"model": model, "name": name, "checkpoint": str(Path(weights).resolve()),
-                           "split_json": str(path), "ratio": spec["ratio"]})
+                           "split_json": str(path), "ratio": spec["ratio"],
+                           "split_method": spec["definition"].get("split_method", "random")})
     names = [run["name"] for run in result]
     if len(set(names)) != len(names) or any(not name or Path(name).name != name or name in {".", ".."}
                                           or "\\" in name for name in names):
@@ -434,9 +607,11 @@ def summarize_metrics(rows):
 
     frame = pd.DataFrame(rows)
     result = []
-    for (model, split, ratio), group in frame.groupby(["model", "split", "ratio"], sort=False):
-        row = {"model": model, "split": split, "ratio": ratio,
-               "n_runs": len(group), "yield_units": "percent"}
+    keys = ["model", "split", *[key for key in ("dataset", "split_method", "ood_type", "ood_tag")
+                                if key in frame and frame[key].notna().any()], "ratio"]
+    for values, group in frame.groupby(keys, sort=False, dropna=False):
+        row = {key: None if pd.isna(value) else value for key, value in zip(keys, values)}
+        row.update(n_runs=len(group), yield_units="percent")
         for metric in METRICS:
             row[f"{metric}_mean"] = float(group[metric].mean())
             row[f"{metric}_std"] = float(group[metric].std(ddof=0))

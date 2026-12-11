@@ -76,6 +76,10 @@ def train_split(c,args):
     paths.output.mkdir(parents=True,exist_ok=True)
     start_epoch,step=0,0
     stopper=ValidationStopper(c["training"].get("patience",50))
+    validation_score_definition = {
+        "tasks": "pooled_rows", "contexts": "equal_weight_r2",
+        "repeats": c["training"].get("validation_aggregation", "predictions"),
+    }
     payload={}
     if args.resume:
         payload=torch.load(paths.last,map_location=device,weights_only=False)
@@ -90,9 +94,13 @@ def train_split(c,args):
         optimizer.load_state_dict(payload["optimizer"])
         start_epoch=int(payload.get("epoch",0))
         step=int(payload["step"])
-        if payload.get("best_validation_r2") is not None:
-            stopper.best=float(payload["best_validation_r2"])
-        stopper.wait=int(payload.get("early_stopping_wait",0))
+        if payload.get("validation_score_definition") == validation_score_definition:
+            if payload.get("best_validation_r2") is not None:
+                stopper.best=float(payload["best_validation_r2"])
+            stopper.wait=int(payload.get("early_stopping_wait",0))
+        elif has_validation:
+            print("Validation aggregation changed: reset the previous best R2 and early-stopping wait; "
+                  "select checkpoints using pooled validation rows from this point.", flush=True)
         if "epoch" not in payload:
             print(f"Legacy step checkpoint: retaining step={step}; epoch count starts at 0.",flush=True)
         if "rng_state" in payload:torch.set_rng_state(payload["rng_state"].cpu())
@@ -112,6 +120,9 @@ def train_split(c,args):
     validation_source=data.summary()["validation_source"]
     print(f"W&B enabled={bool(loggers)}; validation source={validation_source}; "
           f"checkpoint selection={'val/r2' if has_validation else 'last epoch'}",flush=True)
+    if has_validation:
+        print(f"Validation R2: pooled rows per Context; repeat aggregation={validation_score_definition['repeats']}; "
+              "equal-weight mean across Context levels.", flush=True)
     wandb_id=getattr(loggers[0].experiment,"id",None) if loggers else None
     batches=epoch_batch_count(train_tasks,random_split=c["data"]["split_method"]=="random",
         task_batch_size=batch_tasks,max_target_points=model.max_targets)
@@ -145,10 +156,12 @@ def train_split(c,args):
                     if improved:
                         ema.save_checkpoint(paths.weight("best.ckpt"),epoch=epoch,step=step,
                             best_validation_r2=stopper.best if has_validation else None,
-                            validation_source=validation_source,config=c,split_identity=split_identity(c))
+                            validation_source=validation_source,validation_score_definition=validation_score_definition,
+                            config=c,split_identity=split_identity(c))
                         save_run_config(c,paths,selected=True)
                     model.save_checkpoint(paths.last,epoch=epoch,step=step,
                         best_validation_r2=stopper.best if has_validation else None,validation_source=validation_source,
+                        validation_score_definition=validation_score_definition,
                         early_stopping_wait=stopper.wait,wandb_run_id=wandb_id,
                         optimizer=optimizer.state_dict(),ema_state_dict=ema.state_dict(),config=c,split_identity=split_identity(c),
                         rng_state=torch.get_rng_state(),

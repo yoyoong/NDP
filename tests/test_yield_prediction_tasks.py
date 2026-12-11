@@ -17,10 +17,11 @@ import torch
 
 from src.fewshot_yield_prediction import main as fewshot_main
 from src.general_yield_prediction import main as general_main
-from src.metrics.regression import regression_metrics, regression_metrics_from_summary
+from src.metrics.regression import point_regression_metrics, regression_metrics, regression_metrics_from_summary
 from src.metrics.reporting import METRICS
 from src.reaction_condition_recommendation import REPORT_TABLES, Settings, refresh_reports, write_reports
 from src.util.artifacts import ROOT
+from src.workflow import evaluate, validation
 
 
 class RecordedPredictor:
@@ -115,7 +116,7 @@ class YieldPredictionTaskTests(unittest.TestCase):
         self.assertEqual(metadata["context_percentages"], [0.])
         self.assertNotIn("resolved_config", metadata)
 
-    def test_fewshot_preserves_task_context_results_and_macro_averages_by_level(self):
+    def test_fewshot_preserves_task_results_and_pools_all_rows_by_context_level(self):
         self.config["data"].update(split_method="ood", use_context=True)
         self.tasks.append(task("reaction-b", 12, start=100, offset=.15))
         output = self.run_task(fewshot_main)
@@ -133,9 +134,18 @@ class YieldPredictionTaskTests(unittest.TestCase):
         self.assertEqual(len(summary), 2)
         self.assertEqual(set(summary.n_tasks), {2})
         for row in summary.itertuples():
-            selected = by_task[by_task.context_percentage == row.context_percentage]
-            self.assertAlmostEqual(row.r2, selected.r2.mean())
-            self.assertAlmostEqual(row.r2_std, selected.r2.std(ddof=0))
+            selected = predictions[predictions.context_percentage == row.context_percentage]
+            expected = regression_metrics_from_summary(
+                selected.true_yield, selected.prediction_mean, selected.prediction_std,
+                selected.lower, selected.upper, 1e-4,
+            )
+            self.assertEqual(row.target_points, len(selected))
+            for metric in METRICS:
+                self.assertAlmostEqual(getattr(row, metric), expected[metric])
+            task_scores = by_task[by_task.context_percentage == row.context_percentage]
+            self.assertNotAlmostEqual(row.r2, task_scores.r2.mean())
+            self.assertNotAlmostEqual(row.rmse, task_scores.rmse.mean())
+        self.assertTrue({f"{metric}_std" for metric in METRICS}.isdisjoint(summary.columns))
         for index in range(0, len(self.model.calls), 2):
             baseline, observed = self.model.calls[index:index + 2]
             self.assertGreater(len(observed["context"]), 0)
@@ -150,6 +160,8 @@ class YieldPredictionTaskTests(unittest.TestCase):
         metadata = json.loads((output / "evaluation_metadata.json").read_text())
         self.assertFalse(metadata["context_adaptation"]["finetune"])
         self.assertFalse(metadata["config"]["evaluation"]["finetune"])
+        self.assertEqual(metadata["summary_aggregation"],
+                         "All evaluated rows pooled per Context level after repeat pooling.")
 
     def test_fewshot_finetune_requires_explicit_flag_and_preserves_tuning_settings(self):
         self.config["data"].update(split_method="ood", use_context=True)
@@ -171,6 +183,53 @@ class YieldPredictionTaskTests(unittest.TestCase):
                     self.assertEqual({key: call["options"][key] for key in expected}, expected)
                 by_task = pd.read_csv(output / "metrics_by_task.csv")
                 self.assertEqual(by_task.finetune_applied.tolist(), [False, enabled])
+
+    def test_training_validation_matches_evaluation_on_all_rows_per_context(self):
+        self.config["evaluation"].update(finetune=False, repeats=2)
+        self.config["training"] = {"validation_draws": 2, "validation_samples": 3}
+        self.model.validation_seed = self.config["seed"] + 10000
+        second = task("reaction-b", 12, start=100)
+        second["y"] = .2 + .2 * second["y"]
+        second["rxnfp"] = second["y"] + .15
+        self.tasks.append(second)
+        for aggregation in (None, "predictions"):
+            for levels in ([0], [0, 25]):
+                with self.subTest(aggregation=aggregation, levels=levels):
+                    if aggregation is not None:
+                        self.config["training"]["validation_aggregation"] = aggregation
+                    self.model.validation_context_percentages = levels
+                    progress = []
+                    actual = validation(self.model, self.tasks, self.config,
+                                        on_task=lambda done, total: progress.append((done, total)))
+                    predictions, by_task = evaluate(self.model, self.tasks, self.config)
+                    expected = [point_regression_metrics(group.true_yield, group.prediction_mean)["r2"]
+                                for _, group in predictions.groupby("context_percentage")]
+                    self.assertAlmostEqual(actual, np.mean(expected))
+                    self.assertNotAlmostEqual(actual, by_task.r2.mean())
+                    self.assertEqual(progress, [(0, 2), (1, 2), (2, 2)])
+
+    def test_legacy_validation_metrics_pool_all_tasks_within_each_repeat(self):
+        self.config["evaluation"]["finetune"] = False
+        self.config["training"] = {"validation_aggregation": "metrics",
+                                  "validation_draws": 2, "validation_samples": 3}
+        self.model.validation_seed = 123
+        self.tasks.append(task("reaction-b", 12, start=100, offset=.15))
+        actual = validation(self.model, self.tasks, self.config)
+        pooled = {}
+        task_scores = []
+        for index, call in enumerate(self.model.calls):
+            original = next(task for task in self.tasks if task["task_id"] == call["task_id"])
+            truth = original["y"][call["targets"], 0].numpy()
+            means = call["samples"].astype(np.float64).mean(axis=0)
+            # Calls are ordered by task, repeat, then Context level.
+            key = ((index // 2) % 2, index % 2)
+            ys, ps = pooled.setdefault(key, ([], []))
+            ys.extend(truth)
+            ps.extend(means)
+            task_scores.append(point_regression_metrics(truth, means)["r2"])
+        expected = np.mean([point_regression_metrics(ys, ps)["r2"] for ys, ps in pooled.values()])
+        self.assertAlmostEqual(actual, expected)
+        self.assertNotAlmostEqual(actual, np.mean(task_scores))
 
     def test_wrong_split_is_rejected_before_loading_checkpoint(self):
         for main, method, expected in ((general_main, "ood", "fewshot_yield_prediction"),

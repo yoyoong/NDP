@@ -12,17 +12,19 @@ data:
   # Same semantic names across datasets: reactants, catalyst, ligand, base,
   # solvent, additive, reagent, product, reaction, temperature, time, etc.
   ood_type: reactants
-  ood_tag: Halide_I  # Leaf directory for data, checkpoints and outputs.
+  ood_tag: Nonpyridyl  # Leaf directory for data, checkpoints and outputs.
   # Set exactly one nonempty list. The other side is the complement.
   # reactants matches ANY listed molecular SMILES, after canonicalization.
   ood_values:
-    train: null
-    test:
+    train:
+      - BrC1=NC=CC=C1
+      - BrC1=CN=CC=C1
+      - ClC1=NC=CC=C1
+      - ClC1=CN=CC=C1
       - IC1=NC=CC=C1
       - IC1=CN=CC=C1
-      - IC1=CC=C(CC)C=C1
-      - IC1=CC=C(OC)C=C1
-      - IC1=CC=C(C(F)(F)F)C=C1
+    test: null
+
 
 preparation:
   cpu_threads: 4

@@ -21,7 +21,7 @@ from tqdm import tqdm
 from .data.dataset import ReactionTaskDataModule, resolve_dataset_config, context_percentages
 from .models.model import NeuralDiffusionProcess
 from .models.adaptation import finetune_options
-from .metrics.regression import regression_metrics
+from .metrics.regression import point_regression_metrics, regression_metrics
 from .metrics.reporting import METRICS, CONTEXT_COLUMNS, aggregate_task_predictions
 from .util.artifacts import ROOT, local_path, validate_experiment_name, versioned_name
 from .util.utils import lightning_imports, load_config, save_config
@@ -69,7 +69,7 @@ def configuration(path,mode=None,*,for_training=False,data_dir=None,representati
         if patience is not None and (isinstance(patience,bool) or not isinstance(patience,int) or patience<0):
             raise ValueError("training.patience must be a nonnegative integer or null")
         training["patience"]=patience
-        aggregation=training.get("validation_aggregation","metrics")
+        aggregation=training.setdefault("validation_aggregation","predictions")
         if aggregation not in {"metrics","predictions"}:
             raise ValueError("training.validation_aggregation must be metrics or predictions")
         if "seed" in training:
@@ -615,7 +615,7 @@ def run_yield_prediction(args, *, fewshot):
         "prediction_type": model.diffusion.prediction_type, "context_adaptation": adaptation,
         "aggregation": "Pool predictive samples from available repeats per task/context/row_id before scoring.",
         "uncertainty_aggregation": "Empirical mixture of predictive samples, including between-Context variation.",
-        "summary_aggregation": "Equal-weight task mean and population SD per Context level." if fewshot else "All evaluated rows.",
+        "summary_aggregation": "All evaluated rows pooled per Context level after repeat pooling." if fewshot else "All evaluated rows.",
         "fixed_targets": "Across Context levels within each repeat; may differ across repeats." if fewshot else "All evaluated rows in every repeat.",
         "data_split": {key: split_info[key] for key in (
             "validation_source", "validation_sampling_unit", "train_validation_overlap_rows",
@@ -633,8 +633,15 @@ def run_yield_prediction(args, *, fewshot):
 
 
 def validation(model,tasks,config,on_task=None):
+    """Pool all validation rows per Context level before computing R2.
+
+    By default, pool repeats per experimental row first, matching standalone
+    evaluation. Legacy ``metrics`` mode pools tasks within each repeat before
+    averaging repeat scores. Multiple Context levels receive equal weight.
+    """
     settings=config["evaluation"]
-    scores=[]
+    aggregation=config["training"].get("validation_aggregation","predictions")
+    pooled={}
     with torch.no_grad():
         if on_task is not None:on_task(0,len(tasks))
         for index,task in enumerate(tasks,1):
@@ -644,11 +651,17 @@ def validation(model,tasks,config,on_task=None):
                 num_samples=int(config["training"].get("validation_samples",8)),
                 sampling_steps=int(settings.get("sampling_steps",20)),eta=0,
                 seed=model.validation_seed,sample_batch_size=8,**finetune_options(settings,model=model))
-            if config["training"].get("validation_aggregation", "metrics") == "predictions":
-                _, summary = aggregate_task_predictions(task, rows,
+            if aggregation == "predictions":
+                predictions, _ = aggregate_task_predictions(task, rows,
                     float(settings.get("interval_level", .95)), float(settings.get("variance_floor", 1e-4)))
-                scores.extend(r["r2"] for r in summary)
+                for row in predictions:
+                    truth, means = pooled.setdefault((row["context_percentage"], None), ([], []))
+                    truth.append(row["true_yield"])
+                    means.append(row["prediction_mean"])
             else:
-                scores.extend(r["r2"] for r in rows)
+                for row in rows:
+                    truth, means = pooled.setdefault((row["context_percentage"], row["context_repeat"]), ([], []))
+                    truth.extend(row["truth"])
+                    means.extend(row["samples"].mean(axis=0))
             if on_task is not None:on_task(index,len(tasks))
-    return float(np.mean(scores))
+    return float(np.mean([point_regression_metrics(truth, means)["r2"] for truth, means in pooled.values()]))
