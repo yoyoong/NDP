@@ -654,7 +654,7 @@ def _assign_task_cores(
 
 
 def load_reaction_frame(
-    config: Mapping[str, Any], *, for_features: bool = False,
+    config: Mapping[str, Any], *, for_features: bool = False, source_frame: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, str], List[str]]:
     """Load source chemistry; feature preparation bypasses task grouping/filtering."""
     config = resolve_dataset_config(config)
@@ -664,6 +664,8 @@ def load_reaction_frame(
     raw_path = Path(paths["raw_data"])
     sheet_name = config["data"].get("sheet_name", 0)
     if config["data"].get("predefined_split", False):
+        if source_frame is not None:
+            raise ValueError("source_frame cannot replace source-provided train/val/test files")
         split_files = paths.get("predefined_split_files", {})
         missing_splits = [name for name in SPLIT_NAMES if name not in split_files]
         if missing_splits:
@@ -677,6 +679,8 @@ def load_reaction_frame(
             )
             split_frames.append(split_frame)
         frame = pd.concat(split_frames, ignore_index=True)
+    elif source_frame is not None:
+        frame = source_frame.copy()
     else:
         frame = (
             read_table(processed_path)
@@ -961,6 +965,9 @@ def create_data_split(frame: pd.DataFrame, config: Mapping[str, Any]) -> SplitAs
             requested = effective = [len(saved[name]) / len(frame) for name in SPLIT_NAMES]
         tasks = {name: sorted(frame.iloc[rows].task_id.unique()) for name, rows in saved.items()}
         return SplitAssignment(saved, tasks, requested, effective)
+    if config["data"].get("split_name"):
+        raise ValueError("Prepare official Ahneman splits with python -m src.data.prepare_buchwald_hartwig_ahneman "
+                         "--split-name " + config["data"]["split_name"])
     if config["data"].get("predefined_split", False):
         if PREDEFINED_SPLIT_COLUMN not in frame:
             raise ValueError(

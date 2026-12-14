@@ -9,7 +9,7 @@ logging:
 
 experiment_name: drfp.context_0
 data:
-  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/OOD_split_reactants/Nonpyridyl
+  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/Halide_I
   representation: drfp # rxnfp/drfp/role_aware_morgan
   min_task_size: 10
   use_context: false
@@ -48,8 +48,8 @@ training:
   lr: 0.00001
   weight_decay: 0.0001
   ema_decay: 0
-  max_target_points: 384
-  max_context_points: 16
+  max_target_points: 384 # 删除
+  max_context_points: 16 # 删除
   task_batch_size: 1
   gradient_clip_val: 1.0
   cpu_threads: 2

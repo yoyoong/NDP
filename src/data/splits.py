@@ -18,7 +18,8 @@ SOURCE_PATHS = ("raw_data", "processed_data", "reagent_dictionary", "predefined_
 
 def artifact_stages(config):
     """OOD validation aliases test in memory; no duplicate val file is saved."""
-    return ("train", "test") if config["data"]["split_method"] == "ood" else STAGES
+    data = config["data"]
+    return ("train", "test") if data["split_method"] == "ood" or data.get("split_name") else STAGES
 
 
 def split_ratio_name(config):
@@ -42,6 +43,8 @@ def split_ratio_name(config):
 
 def split_ratio_directory(config):
     root = Path(config["paths"].get("data_root", ROOT / "data")) / config["data"]["dataset"]
+    if config["data"].get("split_name"):
+        return root
     return root / split_ratio_name(config)
 
 
@@ -79,6 +82,8 @@ def split_definition(config):
         definition.update(ood_type=data["ood_type"], ood_tag=data["ood_tag"], ood_values=data["ood_values"])
     else:
         definition["random_split_ratios"] = None if data.get("predefined_split") else list(data["random_split_ratios"])
+    if data.get("split_name"):
+        definition.update(split_name=data["split_name"], split_protocol="ahneman_official_v1")
     return definition
 
 
@@ -105,14 +110,21 @@ def split_directory(config):
         return Path(config["data"]["data_dir"])
     root = split_ratio_directory(config)
     identity = split_identity(config)
-    if config["data"]["split_method"] == "ood":
-        directory = root / config["data"]["ood_tag"]
+    data = config["data"]
+    named = data.get("split_name")
+    if named and (data["dataset"] != "buchwald_hartwig_ahneman" or not isinstance(named, str)
+                  or not re.fullmatch(r"FullCV_(?:0[1-9]|10)|Test[1-4]|Plate[1-3]|Plate2_new|Halide_(?:Br|Cl|I)|Pyridyl|Nonpyridyl", named)):
+        raise ValueError("data.split_name must select a supported official Buchwald-Hartwig Ahneman split")
+    if named or data["split_method"] == "ood":
+        tag = named or data["ood_tag"]
+        label = "split_name" if named else "ood_tag"
+        directory = root / tag
         if (directory / "split.json").is_file():
             if read_split_manifest(directory)["identity"] != identity:
-                raise ValueError(f"data.ood_tag={directory.name!r} already belongs to a different split: {directory}. "
-                                 "Choose a different ood_tag for different OOD values or preparation settings")
+                raise ValueError(f"data.{label}={directory.name!r} already belongs to a different split: {directory}. "
+                                 f"Choose a different {label} for different OOD values or preparation settings")
         elif directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
-            raise ValueError(f"OOD tag directory is occupied without a split manifest: {directory}")
+            raise ValueError(f"Split directory is occupied without a split manifest: {directory}")
         return directory
     prefix = "Random"
     selected = config["paths"].get("split_dir")
@@ -195,6 +207,8 @@ def select_data_directory(config):
     result["data"]["dataset"] = definition["dataset"]
     if definition["split_method"] not in {"random", "ood"}:
         raise ValueError("Legacy task-ratio splits must be prepared again with split_method: ood, ood_type and ood_values")
+    if definition.get("split_name") and definition["split_name"] != directory.name:
+        raise ValueError(f"Prepared official directory name must match its data.split_name: {directory}")
     if definition["split_method"] == "ood" and definition.get("ood_tag", directory.name) != directory.name:
         raise ValueError(f"Prepared OOD directory name must match its data.ood_tag: {directory}")
     ratios = definition.get("random_split_ratios", definition.get("split_ratios"))
@@ -207,6 +221,10 @@ def select_data_directory(config):
         result["data"]["legacy_validation_subset"] = True
     result["data"]["split_seed"] = definition["seed"]
     result["data"]["split_min_task_size"] = definition["min_task_size"]
+    if "split_name" in definition:
+        result["data"]["split_name"] = definition["split_name"]
+    else:
+        result["data"].pop("split_name", None)
     for key in ("split_method", "task_fields", "categorical_conditions",
                 "continuous_conditions", "processor", "sheet_name", "columns"):
         result["data"][key] = deepcopy(definition[key])

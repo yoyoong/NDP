@@ -27,7 +27,7 @@ class PrepareDataTests(unittest.TestCase):
         self.config = load_config(PROJECT_DIR / "configs" / "data.yaml")
         self.config["data"].update(dataset=["suzuki_miyaura_perera", "buchwald_hartwig_ahneman",
             "buchwald_hartwig_neves", "buchwald_hartwig_rinehart", "deoxyfluorination_nielsen"],
-            random_split_num=2, split_method="random", random_split_ratios=[.5, .25, .25])
+            random_split_num=2, split_method="random", random_split_ratios=[.5, .25, .25], ood_tag="Halide_Br")
         self.config["paths"] = {"data_root": str(self.root)}
         self.table = fixtures.DataArtifactTests.table
 

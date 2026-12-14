@@ -168,6 +168,35 @@ configs/data.yaml 统一保存数据集列表、划分规则及完整 features �
 
 为每个划分生成 RXNFP、DRFP、Role-aware Morgan 三种特征。data.dataset 可写单个名称或列表，支持 Perera、Ahneman、Neves、Rinehart、Nielsen；data.split_method 只能使用 random、ood 或 [random, ood]。当前默认准备 Ahneman 的 Halide Br 外推划分，测试集包含配置中指定的五个 Br 底物。
 
+Ahneman 原工作簿的预设划分使用专用脚本，可同时指定多个 split_name：
+
+    python -m src.data.prepare_buchwald_hartwig_ahneman --split-name Test1 Test2 Plate2_new --cpu
+    python -m src.data.prepare_buchwald_hartwig_ahneman --split-name Plates1-3 Pyridyl Nonpyridyl --cpu
+    python -m src.data.prepare_buchwald_hartwig_ahneman --split-name all --check-only --cpu
+    python src/data/prepare_buchwald_hartwig_ahneman.py --split-name all --cpu
+
+支持 FullCV_01–FullCV_10、Test1–Test4、Plate1–Plate3、Plate2_new、Halide_Br/Cl/I、Pyridyl、Nonpyridyl，共 23 份划分。Plates1-3 是同一个 tab 的三种留板方案，自动展开为 Plate1、Plate2、Plate3。FullCV 严格复现 [Yield-BERT 原脚本](https://github.com/rxn4chemistry/rxn_yields/blob/master/training_scripts/launch_buchwald_hartwig_training.py) 的实际切点：前 2767 条训练，后 1188 条测试；这与 ReaMVP 随机实验的 2768/1187 相差一条。Test1–Test4 和各 Plate 划分按 [ReaMVP 的固定行号](https://github.com/Meteor-han/ReaMVP/blob/main/downstream/training.py) 切分，五种底物外推按完整底物集合留出，名称指测试组。
+
+专用脚本只从 --config（默认 configs/data.yaml）读取 features、preparation.cpu_threads 和可选的 paths 根目录；数据集、tab 和划分由 --split-name 决定，不受通用 YAML 的 data.split_method/ood_values 影响。--workbook 可覆盖原工作簿。写入前验证每个 tab 的 3955 条实验与 FullCV_01 的组分及产率一致、划分无交叉，并检查 OOD 留出组分不进入训练集；--check-only 只校验、不写文件。
+
+每次严格只处理 --split-name 指定的划分，重复名称去重；启动时打印本次名单和数量。只有单独指定 --split-name all 才处理全部 23 份，all 不能与其他名称混用。已有但未选中的划分保留，不自动生成或删除；需要详细 JSON 日志时添加 --json。
+
+专用脚本按下表显式写入 `split.json` 的 `task_fields`，与通用入口的 `ood_type` 分组规则一致；不采用通用配置中手工填写的任务字段。random/FullCV 保留结构字段用于元数据，训练和评估时每个集合合并为一个全局任务。
+
+| 数据划分 | 任务分组依据 | 训练/测试任务数 |
+|---|---|---|
+| Test1–Test4 | additive | 17 / 5 |
+| Plate1 | additive | 16 / 6 |
+| Plate2、Plate3、Plate2_new | additive | 14 / 8 |
+| Halide_Br、Halide_Cl、Halide_I | electrophile + nucleophile | 10 / 5 |
+| Pyridyl | electrophile + nucleophile | 9 / 6 |
+| Nonpyridyl | electrophile + nucleophile | 6 / 9 |
+| random（包括 FullCV） | 每个集合一个全局任务 | 1 / 1 |
+
+输出直接放在 data/buchwald_hartwig_ahneman/<split_name>/，包含 train.csv、test.csv、split.json 和 rxnfp/、drfp/、role_aware_morgan/ 下的 train.pt、test.pt。CSV 仅保存反应物、产物、条件和产率；已有 CSV 和有效特征复用，--rebuild-features 仅重建特征。FullCV 不设独立验证集；其余 OOD 划分沿用 test 作为内存中的 val，无重复 val.csv/val.pt。训练和评估将 data.data_dir 指向该目录，并用 data.representation 选择特征即可，例如：
+
+    python train.py --config configs/ndp_yield_ood.yaml --data-dir data/buchwald_hartwig_ahneman/Test1 --representation drfp --gpu 2
+
 三个模型模板仅保留 data.data_dir、representation 和任务/Context 加载参数。random 模板默认选 Ahneman/Random1 的 role_aware_morgan，两个 OOD 模板默认选 Ahneman/OOD_split_reactants/Halide_Br 的 drfp。特征输入设置来自所选划分的元数据；默认 include_conditions: false，适用于产率与联合条件生成。调整特征参数需要重新运行准备脚本，历史使用 include_conditions: true 的检查点需保留原特征设置。
 训练仅从 train 更新参数。random 按独立 val 选择 EMA checkpoint；若 validation 比例为 0，则不验证、不早停，保存最后一轮 EMA。ood 直接用 test 验证及选择 checkpoint，与所复现的外推实验流程一致，元数据标记 validation_source: test：
 
