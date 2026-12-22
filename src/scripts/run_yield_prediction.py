@@ -1,10 +1,12 @@
-"""Train/evaluate independent prepared random splits and summarize each ratio.
+"""Train/evaluate prepared random or named splits and summarize each group.
 
 python -m src.scripts.run_yield_prediction --gpu 2
 python src/scripts/run_yield_prediction.py --ratios 70:30 50:50 --dry-run
+python -m src.scripts.run_yield_prediction --splits all --representation drfp --gpu 2
 
-The default is five independent splits per ratio, not five diffusion sampling
-repeats on one checkpoint. MAE/RMSE use fractional yields; std uses ddof=0.
+The default is five independent models per random ratio and one per named
+split. Named splits keep their prepared membership fixed.
+MAE/RMSE use fractional yields; std uses ddof=0.
 Training runs always replace earlier results, including with --resume.
 """
 from __future__ import annotations
@@ -12,6 +14,7 @@ from __future__ import annotations
 import argparse
 from copy import deepcopy
 import csv
+import fcntl
 import json
 import math
 from pathlib import Path
@@ -30,6 +33,9 @@ from src.util.artifacts import ROOT, local_path
 
 METRICS = ("r2", "mae", "rmse")
 REPRESENTATIONS = ("rxnfp", "drfp", "role_aware_morgan")
+REACTANT_SPLITS = ("Halide_Br", "Halide_Cl", "Halide_I", "Pyridyl", "Nonpyridyl")
+NAMED_SPLITS = (*REACTANT_SPLITS, "Test1", "Test2", "Test3", "Test4",
+                "Plate1", "Plate2", "Plate3", "Plate2_new")
 PREPARE_HINT = "Run python -m src.data.prepare_data --config configs/data.yaml first."
 
 
@@ -70,11 +76,58 @@ def resolve_path(value):
     return (path if path.is_absolute() else ROOT / path).resolve()
 
 
+def parse_named_split(value):
+    aliases = {name.lower().replace("_", ""): name for name in (*NAMED_SPLITS, "all")}
+    key = value.lower().replace("_", "").replace(" ", "").replace("-", "")
+    if key not in aliases:
+        raise argparse.ArgumentTypeError(f"Unknown split {value!r}; choose from {', '.join(NAMED_SPLITS)}, all")
+    return aliases[key]
+
+
+def named_jobs(names, data_root, dataset, representation, output, start_seed, runs):
+    if dataset != "buchwald_hartwig_ahneman":
+        raise ValueError("--splits selects Buchwald-Hartwig Ahneman splits; set --dataset buchwald_hartwig_ahneman")
+    if "all" in names:
+        if len(names) != 1:
+            raise ValueError("Use --splits all alone")
+        names = NAMED_SPLITS
+    jobs = []
+    root = data_root / dataset
+    for name in dict.fromkeys(names):
+        directory = root / name
+        # Prefer the official flat layout; retain older reactant OOD directories.
+        if not (directory / "split.json").is_file() and name in REACTANT_SPLITS:
+            directory = root / "OOD_split_reactants" / name
+        hint = ("Run python -m src.data.prepare_buchwald_hartwig_ahneman "
+                f"--split-name {name} first.")
+        if not (directory / "split.json").is_file():
+            raise FileNotFoundError(f"Missing prepared split {name}: {directory}/split.json. {hint}")
+        manifest = read_split_manifest(directory)
+        definition = manifest["definition"]
+        if (definition.get("dataset") != dataset or definition.get("split_method") != "ood"
+                or definition.get("split_name", definition.get("ood_tag")) != name
+                or definition.get("ood_tag", name) != name):
+            raise ValueError(f"Split metadata does not match {dataset}/{name}: {directory}")
+        if manifest.get("prepared", {}).get("version") != 1:
+            raise ValueError(f"Missing preparation metadata: {directory}. {hint}")
+        # OOD validation aliases test in memory; it has no separate val files.
+        for stage in ("train", "test"):
+            for path in (directory / f"{stage}.csv", directory / representation / f"{stage}.pt"):
+                if not path.is_file():
+                    raise FileNotFoundError(f"Missing {path}. {hint}")
+        for repeat, seed in enumerate(range(start_seed, start_seed + runs), 1):
+            jobs.append({"split": name, "repeat": repeat, "seed": seed, "split_id": directory.name,
+                         "split_identity": manifest["identity"], "frame_fingerprint": manifest["frame_fingerprint"],
+                         "data_dir": str(directory.resolve()),
+                         "run_dir": str(output / name / f"repeat_{repeat}_seed_{seed}")})
+    return jobs
+
+
 def build_plan(args):
     config = read_yaml(resolve_path(args.config))
     preparation = read_yaml(resolve_path(args.data_config))
     if config.get("diffusion", {}).get("mode") != "yield":
-        raise ValueError("Select a yield training config, e.g. configs/ndp_yield_random.yaml")
+        raise ValueError("Select a yield training config, e.g. configs/yield_predict.yaml")
     data = config.setdefault("data", {})
     template_dir = resolve_path(data["data_dir"]) if data.get("data_dir") else None
     dataset = args.dataset or data.get("dataset")
@@ -93,7 +146,36 @@ def build_plan(args):
         data_root = dataset_dir.parent
     else:
         data_root = resolve_path(config.get("paths", {}).get("data_root", "data"))
-    output = local_path(resolve_path(args.output_dir or f"outputs/ndp_random_splits/{dataset}/{representation}"))
+    category = "ndp_named_splits" if args.splits else "ndp_random_splits"
+    output = local_path(resolve_path(args.output_dir or f"outputs/{category}/{dataset}/{representation}"))
+    start_seed = args.start_seed if args.start_seed is not None else int(preparation.get("seed", 42))
+    if start_seed < 0 or start_seed + args.runs > 2**32:
+        raise ValueError("Split/training seeds must be in [0, 2**32)")
+    if args.splits:
+        jobs = named_jobs(args.splits, data_root, dataset, representation, output, start_seed, args.runs)
+    else:
+        jobs = random_jobs(args, preparation, data_root, dataset, representation, output, start_seed)
+
+    data.update(representation=representation, use_context=False, context_type="count", context_num=[0], min_context=0)
+    data.pop("context_percentages",None)
+    config.setdefault("training", {})["validation_context_num"] = [0]
+    config["training"].pop("validation_context_percentages",None)
+    config.setdefault("evaluation", {})["finetune"] = False
+    if args.max_epochs is not None:
+        config["training"]["max_epochs"] = args.max_epochs
+    for key in ("num_samples", "sampling_steps", "repeats"):
+        value = getattr(args, "evaluation_repeats" if key == "repeats" else key)
+        if value is not None:
+            config["evaluation"][key] = value
+    plan = {"version": 1, "dataset": dataset, "representation": representation,
+            "runs_per_split": args.runs, "std_ddof": 0, "yield_units": "fraction",
+            "config": config, "output_dir": str(output), "jobs": jobs}
+    if not args.splits:
+        plan["runs_per_ratio"] = args.runs
+    return plan
+
+
+def random_jobs(args, preparation, data_root, dataset, representation, output, start_seed):
     ratios = args.ratios or preparation["data"]["random_split_ratios"]
     if ratios and isinstance(ratios[0], (int, float)):
         ratios = [ratios]
@@ -102,10 +184,6 @@ def build_plan(args):
               for ratio in ratios]
     if not groups or len(groups) != len(set(groups)):
         raise ValueError("Provide distinct split ratios")
-    start_seed = args.start_seed if args.start_seed is not None else int(preparation.get("seed", 42))
-    if start_seed < 0 or start_seed + args.runs > 2**32:
-        raise ValueError("Split/training seeds must be in [0, 2**32)")
-
     # Resolve all inputs before launching the first training job. Directory
     # numbering is not a seed contract: select by the manifest's actual seed.
     jobs = []
@@ -150,18 +228,7 @@ def build_plan(args):
                          "data_dir": str(directory.resolve()),
                          "run_dir": str(output / group / f"repeat_{repeat}_seed_{seed}")})
 
-    data.update(representation=representation, use_context=False, context_percentages=[0], min_context=0)
-    config.setdefault("training", {})["validation_context_percentages"] = [0]
-    config.setdefault("evaluation", {})["finetune"] = False
-    if args.max_epochs is not None:
-        config["training"]["max_epochs"] = args.max_epochs
-    for key in ("num_samples", "sampling_steps", "repeats"):
-        value = getattr(args, "evaluation_repeats" if key == "repeats" else key)
-        if value is not None:
-            config["evaluation"][key] = value
-    return {"version": 1, "dataset": dataset, "representation": representation,
-            "runs_per_ratio": args.runs, "std_ddof": 0, "yield_units": "fraction",
-            "config": config, "output_dir": str(output), "jobs": jobs}
+    return jobs
 
 
 def paths_for(job):
@@ -215,8 +282,9 @@ def read_metrics(job, plan):
             or evaluated_config.get("data", {}).get("representation") != plan["representation"]
             or Path(metadata.get("checkpoint", "")).resolve() != paths["best"].resolve()):
         raise ValueError(f"Evaluation metadata does not match this run: {path.parent}")
+    group_key = "split" if "split" in job else "ratio"
     return {"dataset": plan["dataset"], "representation": plan["representation"],
-            "ratio": job["ratio"], "repeat": job["repeat"], "seed": job["seed"],
+            group_key: job[group_key], "repeat": job["repeat"], "seed": job["seed"],
             "split_id": job["split_id"], "data_dir": job["data_dir"],
             "yield_units": "fraction", **scores, "evaluation_dir": str(path.parent)}
 
@@ -225,12 +293,13 @@ def summarize(rows, expected_runs):
     """Equal weight per independently trained model; population std (ddof=0)."""
     groups = {}
     for row in rows:
-        groups.setdefault((row["dataset"], row["representation"], row["ratio"]), []).append(row)
+        group_key = "split" if "split" in row else "ratio"
+        groups.setdefault((row["dataset"], row["representation"], group_key, row[group_key]), []).append(row)
     result = []
-    for (dataset, representation, ratio), group in groups.items():
+    for (dataset, representation, group_key, name), group in groups.items():
         if len({row["seed"] for row in group}) != len(group) or len(group) > expected_runs:
-            raise ValueError(f"Duplicate or too many runs for ratio {ratio}")
-        summary = {"dataset": dataset, "representation": representation, "ratio": ratio,
+            raise ValueError(f"Duplicate or too many runs for {group_key} {name}")
+        summary = {"dataset": dataset, "representation": representation, group_key: name,
                    "n_runs": len(group), "expected_runs": expected_runs,
                    "complete": len(group) == expected_runs, "std_ddof": 0, "yield_units": "fraction"}
         for metric in METRICS:
@@ -242,7 +311,7 @@ def summarize(rows, expected_runs):
 
 
 def write_tables(plan, rows):
-    summaries = summarize(rows, plan["runs_per_ratio"])
+    summaries = summarize(rows, plan["runs_per_split"])
     for filename, records in (("metrics.csv", rows), ("summary.csv", summaries)):
         if records:
             path = Path(plan["output_dir"]) / filename
@@ -255,24 +324,44 @@ def write_tables(plan, rows):
     return summaries
 
 
+def job_label(job):
+    group_key = "split" if "split" in job else "ratio"
+    return f"{group_key}={job[group_key]}"
+
+
 def execute_plan(plan, args):
     output = Path(plan["output_dir"])
-    experiment = output / "experiment.json"
     if args.dry_run:
         for job in plan["jobs"]:
-            print(f"\n{job['ratio']} repeat={job['repeat']} seed={job['seed']} data={job['data_dir']}")
+            print(f"\n{job_label(job)} repeat={job['repeat']} seed={job['seed']} data={job['data_dir']}")
             for command in commands_for(job, args):
                 print(shlex.join(command))
         print(f"\n{len(plan['jobs'])} training/evaluation pairs; summary: {output / 'summary.csv'}")
         return output
+    output.mkdir(parents=True, exist_ok=True)
+    # Keep the lock file in place: unlinking it would let another process lock
+    # a different inode while this output directory is still in use.
+    with (output / ".run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"An experiment is already running in {output}; "
+                               "use a different --output-dir or wait for it to finish") from None
+        return _execute_plan(plan, args)
+
+
+def _execute_plan(plan, args):
+    output = Path(plan["output_dir"])
+    experiment = output / "experiment.json"
     if not args.aggregate_only:
-        # Remove only this script's run artifacts, including obsolete ratios or
-        # seeds. Stale checkpoints must not trigger train.py's collision guard.
-        for directory in output.glob("Random_split_*/repeat_*_seed_*"):
-            if directory.is_symlink():
-                directory.unlink()
-            elif directory.is_dir():
-                shutil.rmtree(directory)
+        # Remove generated runs for old ratios/names/seeds while retaining
+        # unrelated files and the output lock.
+        for group in ("Random_split_*", *NAMED_SPLITS):
+            for directory in output.glob(f"{group}/repeat_*_seed_*"):
+                if directory.is_symlink():
+                    directory.unlink()
+                elif directory.is_dir():
+                    shutil.rmtree(directory)
         for filename in ("metrics.csv", "summary.csv", "metrics.csv.tmp", "summary.csv.tmp"):
             (output / filename).unlink(missing_ok=True)
         write_json(experiment, plan)
@@ -280,7 +369,7 @@ def execute_plan(plan, args):
     rows = []
     for index, job in enumerate(plan["jobs"], 1):
         paths = paths_for(job)
-        print(f"\n[{index}/{len(plan['jobs'])}] ratio={job['ratio']} repeat={job['repeat']} seed={job['seed']}", flush=True)
+        print(f"\n[{index}/{len(plan['jobs'])}] {job_label(job)} repeat={job['repeat']} seed={job['seed']}", flush=True)
         if args.aggregate_only:
             state = json.loads(paths["state"].read_text(encoding="utf-8")) if paths["state"].exists() else {}
             if state.get("stage") != "complete":
@@ -305,22 +394,29 @@ def execute_plan(plan, args):
     for row in summaries:
         values = "  ".join(f"{metric.upper()}={row[f'{metric}_mean']:.6f} ± {row[f'{metric}_std']:.6f}"
                            for metric in METRICS)
-        print(f"{row['ratio']} (n={row['n_runs']}): {values}")
+        print(f"{row.get('split', row.get('ratio'))} (n={row['n_runs']}): {values}")
     print(f"Per-run metrics: {output / 'metrics.csv'}\nMean/std: {output / 'summary.csv'}", flush=True)
     return output
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--config", default="configs/ndp_yield_random.yaml", help="Training template")
+    parser.add_argument("--config", default="configs/yield_predict.yaml", help="Training template")
     parser.add_argument("--data-config", default="configs/data.yaml", help="Default ratio list and first split seed")
     parser.add_argument("--dataset", help="Default: dataset selected by the training template")
     parser.add_argument("--data-root", help="Prepared data root containing dataset directories")
     parser.add_argument("--representation", choices=REPRESENTATIONS)
-    parser.add_argument("--ratios", nargs="+", type=parse_ratio, help="For example: 70:30 50:50 5:95; default: data config ratios")
-    parser.add_argument("--runs", type=int, default=5, help="Independent splits/models per ratio (default: 5)")
-    parser.add_argument("--start-seed", type=int, help="First prepared split seed; each subsequent run adds one")
-    parser.add_argument("--output-dir", help="Default: outputs/ndp_random_splits/<dataset>/<representation>")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--ratios", nargs="+", type=parse_ratio,
+                           help="For example: 70:30 50:50 5:95; default: data config ratios")
+    selection.add_argument("--splits", "--split-name", nargs="+", type=parse_named_split,
+                           help=f"Named Ahneman splits: {', '.join(NAMED_SPLITS)}, or all")
+    parser.add_argument("--runs", type=int,
+                        help="Independent models per group (default: 1 for --splits, 5 for random ratios)")
+    parser.add_argument("--start-seed", type=int,
+                        help="First split/training seed; named splits keep their prepared rows fixed")
+    parser.add_argument("--output-dir",
+                        help="Default: outputs/ndp_random_splits/<dataset>/<representation>; --splits uses ndp_named_splits")
     parser.add_argument("--max-epochs", type=int)
     parser.add_argument("--num-samples", type=int)
     parser.add_argument("--sampling-steps", type=int)
@@ -337,6 +433,8 @@ def main(argv=None):
         value = getattr(args, key)
         if value is not None and value < 1:
             parser.error(f"--{key.replace('_', '-')} must be positive")
+    if args.runs is None:
+        args.runs = 1 if args.splits else 5
     # This orchestration process never imports torch. Each child configures CUDA
     # visibility in its own CLI bootstrap before loading the model.
     return execute_plan(build_plan(args), args)

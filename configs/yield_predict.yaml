@@ -1,5 +1,5 @@
 # Direct yield diffusion with random row splits; Context is disabled.
-seed: 42
+seed: 2026
 
 logging:
   wandb:
@@ -9,11 +9,12 @@ logging:
     mode: online
 
 data:
-  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/Random_split_70_30/Random1
-  representation: role_aware_morgan
+  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/OOD_split_reactants/Pyridyl
+  representation: drfp # rxnfp/drfp/role_aware_morgan
   min_task_size: 10
   use_context: false
-  context_percentages: [0]
+  context_type: count
+  context_num: [0]
   min_context: 0
   train_only_categorical_vocab: true
   task_batch_size: 1
@@ -43,15 +44,15 @@ training:
   patience: 50
   log_every_n_steps: 1
   enable_progress_bar: true
-  lr: 0.001
+  lr: 0.0001
   weight_decay: 0.0001
-  ema_decay: 0.98
+  ema_decay: 0.9
   max_target_points: 128
   max_context_points: 64
   task_batch_size: 1
   gradient_clip_val: 1.0
   cpu_threads: 4
-  validation_context_percentages: [0]
+  validation_context_num: [0]
   validation_samples: 8
   inverse_probability: 0.25
   unconditional_probability: 0.2

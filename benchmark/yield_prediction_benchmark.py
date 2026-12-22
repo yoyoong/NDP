@@ -91,7 +91,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=MODEL_MODULES, required=True)
     parser.add_argument("--checkpoint", required=True,
-                        help="Initialization assets (YieldBERT/T5Chem/ReaMVP/HiCLR pretrained weights, AlignReact condition GIN or UA-GNN config), "
+                        help="Initialization assets (including MetaRF source directory), "
                              "or trained weights for evaluate; accepts {run}")
     parser.add_argument("--split-json", nargs="+", required=True,
                         help="Benchmark ratio JSONs or NDP prepared split.json files, including OOD splits")
@@ -102,9 +102,9 @@ def main(argv=None):
     parser.add_argument("--label-column", default="yield")
     parser.add_argument("--reaction-column", help="Default: reaction_smiles/reaction/rxn/text, or assemble components")
     parser.add_argument("--condition-columns", nargs="+", default=list(CONDITION_COLUMNS))
-    parser.add_argument("--batch-size", type=int, help="Prediction batch size: YieldBERT/HiCLR 32, UA-GNN/ReaMVP/AlignReact 128, T5Chem 64")
-    parser.add_argument("--train-batch-size", type=int, help="Training batch size: YieldBERT 16, UA-GNN/ReaMVP/AlignReact 128, T5Chem/HiCLR 32")
-    parser.add_argument("--epochs", type=int, help="Fixed epochs: YieldBERT 10, UA-GNN 500, T5Chem 100, ReaMVP 50, HiCLR/AlignReact 200; no test-based selection")
+    parser.add_argument("--batch-size", type=int, help="Prediction batch size; see model defaults")
+    parser.add_argument("--train-batch-size", type=int, help="Training batch or MetaRF task sample size; see model defaults")
+    parser.add_argument("--epochs", type=int, help="Fixed epochs, MetaRF 20 by default; no test-based selection")
     parser.add_argument("--learning-rate", type=float, help="Defaults: YieldBERT 9.659e-5, UA-GNN/ReaMVP/HiCLR 1e-3, T5Chem/AlignReact 5e-4; HiCLR backbone uses 0.1x")
     parser.add_argument("--seed", type=int, default=42, help="Model training seed; split seeds are in the JSON files")
     parser.add_argument("--cpu-threads", type=int, default=4)

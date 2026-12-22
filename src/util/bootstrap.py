@@ -10,7 +10,7 @@ from typing import Optional
 import yaml
 
 
-def configure_cuda_from_cli(section: str, default_config: str = "configs/ndp_yield_random.yaml", *,
+def configure_cuda_from_cli(section: str, default_config: str = "configs/yield_predict.yaml", *,
                             argv=None) -> Optional[str]:
     """Restrict CUDA visibility before PyTorch performs its lazy device checks.
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 from shlex import quote
 from src.util.bootstrap import configure_cuda_from_cli
-configure_cuda_from_cli("training", "configs/ndp_yield_random.yaml")
+configure_cuda_from_cli("training", "configs/yield_predict.yaml")
 import torch
 import numpy as np
 from copy import deepcopy
@@ -18,7 +18,7 @@ from src.workflow import (
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config",default="configs/ndp_yield_random.yaml")
+    p.add_argument("--config",default="configs/yield_predict.yaml")
     p.add_argument("--data-dir",help="Prepared split directory, e.g. data/buchwald_hartwig_ahneman/Random_split_70_30/Random2")
     p.add_argument("--representation",choices=["rxnfp","drfp","role_aware_morgan"],
         help="Override data.representation from the config")
@@ -175,8 +175,11 @@ def train_split(c,args):
     selection=f"val/r2={stopper.best:.6f}" if has_validation else "last epoch (no validation rows)"
     print(f"Best checkpoint: {paths.weight('best.ckpt')}; {selection}",flush=True)
     print(f"Last checkpoint: {paths.last}",flush=True)
-    command="general_yield_prediction" if c["data"]["split_method"]=="random" else "fewshot_yield_prediction"
-    print(f"Evaluate: python -m src.{command} --config {quote(str(paths.weight('config.yaml')))}",flush=True)
+    print(f"Evaluate: python -m src.general_yield_prediction --config {quote(str(paths.weight('config.yaml')))}",flush=True)
+    if any(value>0 for value in c["data"]["context_num"]):
+        levels=" ".join(f"{value:g}" for value in c["data"]["context_num"] if value>0)
+        print(f"Fine-tune: python -m src.finetune_yield_prediction --config {quote(str(paths.weight('config.yaml')))} "
+              f"--context-type {c['data']['context_type']} --context-num {levels}",flush=True)
     return {"split_id":c["data"]["split_id"],"seed":int(c["seed"]),
             "data_dir":c["data"]["data_dir"],
             "config":str(paths.weight("config.yaml")),"checkpoint":str(paths.weight("best.ckpt"))}

@@ -1,6 +1,7 @@
 """Check independent split orchestration and aggregation without model imports."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import csv
+import fcntl
 import hashlib
 from io import StringIO
 import json
@@ -30,7 +31,7 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
                                                "representation": "drfp"},
                        "diffusion": {"mode": "yield"}, "training": {"max_epochs": 2, "seed": 999},
                        "evaluation": {"repeats": 1, "num_samples": 4, "sampling_steps": 2}}
-        (self.root / "configs/ndp_yield_random.yaml").write_text(yaml.safe_dump(self.config))
+        (self.root / "configs/yield_predict.yaml").write_text(yaml.safe_dump(self.config))
         (self.root / "configs/data.yaml").write_text(yaml.safe_dump(
             {"seed": 42, "data": {"random_split_ratios": [[.7, 0, .3], [.5, 0, .5]]}}))
         self.directories = []
@@ -53,6 +54,35 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
     def run_cli(self, *options):
         with redirect_stdout(StringIO()):
             return batch.main(["--cpu", *options])
+
+    def prepare_named_splits(self, *, grouped=False):
+        dataset = "buchwald_hartwig_ahneman"
+        self.config["data"]["data_dir"] = str(self.root / "data" / dataset / "Test1")
+        (self.root / "configs/yield_predict.yaml").write_text(yaml.safe_dump(self.config))
+        # Named runs must not depend on a random-ratio list in the data config.
+        (self.root / "configs/data.yaml").write_text(yaml.safe_dump({"seed": 42}))
+        directories = {}
+        for index, name in enumerate(batch.NAMED_SPLITS):
+            directory = self.root / "data" / dataset
+            legacy = grouped and name in batch.REACTANT_SPLITS
+            if legacy:
+                directory /= "OOD_split_reactants"
+            directory /= name
+            (directory / "drfp").mkdir(parents=True)
+            definition = {"dataset": dataset, "split_method": "ood", "seed": 0,
+                          "ood_type": "reactants" if name in batch.REACTANT_SPLITS else "additive",
+                          "ood_tag": name}
+            if not legacy:
+                definition["split_name"] = name
+            manifest = {"version": 1, "definition": definition, "frame_fingerprint": f"sheet-{index}",
+                        "identity": hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest(),
+                        "prepared": {"version": 1}}
+            (directory / "split.json").write_text(json.dumps(manifest))
+            for stage in ("train", "test"):
+                (directory / f"{stage}.csv").touch()
+                (directory / "drfp" / f"{stage}.pt").touch()
+            directories[name] = directory
+        return directories
 
     def fake_subprocess(self, command, *, cwd, check):
         self.assertEqual(cwd, self.root)
@@ -142,6 +172,38 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
         with (output / "metrics.csv").open() as handle:
             self.assertEqual(len(list(csv.DictReader(handle))), 1)
 
+    def test_concurrent_runs_cannot_remove_or_aggregate_active_run_artifacts(self):
+        output = self.root / "outputs/ndp_random_splits/toy/drfp"
+        checkpoint = output / "Random_split_70_30/repeat_1_seed_42/checkpoints/best-ndp.ckpt"
+        checkpoint.parent.mkdir(parents=True)
+        checkpoint.write_bytes(b"active checkpoint")
+        experiment = output / "experiment.json"
+        experiment.write_text("active plan")
+        with (output / ".run.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for flags in ((), ("--resume",), ("--aggregate-only",)):
+                with self.subTest(flags=flags), patch.object(batch.subprocess, "run") as run:
+                    with self.assertRaisesRegex(RuntimeError, "already running.*--output-dir"):
+                        self.run_cli("--ratios", "70:30", "--runs", "1", *flags)
+                    run.assert_not_called()
+                    self.assertEqual(checkpoint.read_bytes(), b"active checkpoint")
+                    self.assertEqual(experiment.read_text(), "active plan")
+
+    def test_output_lock_covers_both_subprocesses_and_is_released_after_completion(self):
+        output = self.root / "outputs/ndp_random_splits/toy/drfp"
+
+        def run_with_lock_check(command, **kwargs):
+            with (output / ".run.lock").open("a") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.fake_subprocess(command, **kwargs)
+
+        with patch.object(batch.subprocess, "run", side_effect=run_with_lock_check) as run:
+            self.run_cli("--ratios", "70:30", "--runs", "1")
+        self.assertEqual(run.call_count, 2)
+        with (output / ".run.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_dry_run_validates_all_splits_without_writes_or_subprocesses(self):
         with patch.object(batch.subprocess, "run") as run:
             output = self.run_cli("--dry-run", "--ratios", "70:30")
@@ -221,6 +283,116 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
         metadata.write_text(json.dumps(saved))
         with self.assertRaisesRegex(ValueError, "metadata does not match"):
             self.run_cli("--ratios", "70:30", "--aggregate-only")
+
+    def test_all_named_splits_default_to_one_model_per_prepared_split(self):
+        directories = self.prepare_named_splits()
+        with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess) as run:
+            output = self.run_cli("--splits", "all")
+        self.assertEqual(run.call_count, 26)
+        self.assertEqual(output, self.root / "outputs/ndp_named_splits/buchwald_hartwig_ahneman/drfp")
+        plan = json.loads((output / "experiment.json").read_text())
+        self.assertEqual(len(plan["jobs"]), 13)
+        self.assertEqual(plan["runs_per_split"], 1)
+        for name in batch.NAMED_SPLITS:
+            jobs = [job for job in plan["jobs"] if job["split"] == name]
+            self.assertEqual([job["seed"] for job in jobs], [42])
+            self.assertEqual({job["data_dir"] for job in jobs}, {str(directories[name])})
+            self.assertEqual(len({job["split_identity"] for job in jobs}), 1)
+        with (output / "metrics.csv").open() as handle:
+            metrics = list(csv.DictReader(handle))
+        self.assertEqual(len(metrics), 13)
+        self.assertNotIn("ratio", metrics[0])
+        with (output / "summary.csv").open() as handle:
+            summaries = list(csv.DictReader(handle))
+        self.assertEqual([row["split"] for row in summaries], list(batch.NAMED_SPLITS))
+        for row in summaries:
+            self.assertEqual((row["n_runs"], row["expected_runs"], row["complete"]), ("1", "1", "True"))
+            self.assertAlmostEqual(float(row["r2_mean"]), .1)
+            self.assertEqual(float(row["r2_std"]), 0.)
+        with patch.object(batch.subprocess, "run") as run:
+            self.run_cli("--splits", "all", "--aggregate-only")
+        run.assert_not_called()
+
+    def test_named_aliases_deduplicate_and_dry_run_preserves_outputs(self):
+        self.prepare_named_splits()
+        with patch.object(batch.subprocess, "run") as run:
+            output = self.run_cli("--split-name", "Halide Br", "halide_cl", "Halide_Br", "--dry-run")
+        run.assert_not_called()
+        self.assertFalse(output.exists())
+        with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess) as run:
+            self.run_cli("--splits", "Halide Br", "halide_cl", "Halide_Br", "--runs", "1")
+        self.assertEqual(run.call_count, 4)
+        plan = json.loads((output / "experiment.json").read_text())
+        self.assertEqual([job["split"] for job in plan["jobs"]], ["Halide_Br", "Halide_Cl"])
+        before = {path: path.read_bytes() for path in output.rglob("*") if path.is_file()}
+        self.run_cli("--splits", "all", "--dry-run")
+        self.assertEqual(before, {path: path.read_bytes() for path in output.rglob("*") if path.is_file()})
+
+    def test_named_splits_support_legacy_ood_layout_and_prefer_official_flat_layout(self):
+        import shutil
+        directories = self.prepare_named_splits(grouped=True)
+        official = self.root / "data/buchwald_hartwig_ahneman/Halide_Br"
+        shutil.copytree(directories["Halide_Br"], official)
+        path = official / "split.json"
+        manifest = json.loads(path.read_text())
+        manifest["definition"]["split_name"] = "Halide_Br"
+        manifest["identity"] = hashlib.sha256(json.dumps(manifest["definition"], sort_keys=True).encode()).hexdigest()
+        path.write_text(json.dumps(manifest))
+        directories["Halide_Br"] = official
+        with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess):
+            output = self.run_cli("--splits", "all", "--runs", "1", "--start-seed", "2026")
+        plan = json.loads((output / "experiment.json").read_text())
+        self.assertEqual({job["data_dir"] for job in plan["jobs"]}, {str(path) for path in directories.values()})
+        self.assertEqual({job["seed"] for job in plan["jobs"]}, {2026})
+
+    def test_missing_named_features_are_rejected_before_any_training(self):
+        directories = self.prepare_named_splits()
+        (directories["Plate2_new"] / "drfp/test.pt").unlink()
+        with patch.object(batch.subprocess, "run") as run, self.assertRaisesRegex(
+            FileNotFoundError, "prepare_buchwald_hartwig_ahneman",
+        ):
+            self.run_cli("--splits", "all")
+        run.assert_not_called()
+        self.assertFalse((self.root / "outputs").exists())
+
+    def test_named_metadata_must_match_the_requested_split(self):
+        directories = self.prepare_named_splits()
+        path = directories["Test1"] / "split.json"
+        original = json.loads(path.read_text())
+        for change in ({"dataset": "toy"}, {"split_method": "random"},
+                       {"split_name": "Test2"}, {"ood_tag": "Test2"}):
+            manifest = json.loads(json.dumps(original))
+            manifest["definition"].update(change)
+            manifest["identity"] = hashlib.sha256(json.dumps(manifest["definition"], sort_keys=True).encode()).hexdigest()
+            path.write_text(json.dumps(manifest))
+            with self.subTest(change=change), patch.object(batch.subprocess, "run") as run:
+                with self.assertRaisesRegex(ValueError, "metadata does not match"):
+                    self.run_cli("--splits", "Test1")
+                run.assert_not_called()
+
+    def test_changed_named_selection_cleans_only_generated_runs_in_its_output(self):
+        self.prepare_named_splits()
+        with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess):
+            output = self.run_cli("--splits", "all", "--runs", "1")
+        (output / "notes.txt").write_text("keep notes")
+        random_marker = self.root / "outputs/ndp_random_splits/buchwald_hartwig_ahneman/drfp/summary.csv"
+        random_marker.parent.mkdir(parents=True)
+        random_marker.write_text("keep random results")
+        with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess):
+            self.run_cli("--splits", "Test1", "Plate2_new", "--runs", "1")
+        self.assertEqual(len(list(output.glob("*/repeat_*_seed_*"))), 2)
+        self.assertEqual((output / "notes.txt").read_text(), "keep notes")
+        self.assertEqual(random_marker.read_text(), "keep random results")
+
+    def test_invalid_named_selections_are_rejected_without_writes(self):
+        self.prepare_named_splits()
+        for options in (("--splits", "all", "Test1"), ("--splits", "Test1", "--dataset", "toy")):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.run_cli(*options)
+        for options in (("--splits", "unknown"), ("--splits", "Test1", "--ratios", "70:30")):
+            with self.subTest(options=options), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.run_cli(*options)
+        self.assertFalse((self.root / "outputs").exists())
 
 
 if __name__ == "__main__":

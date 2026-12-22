@@ -29,6 +29,7 @@ REACTION_COLUMNS = ("reaction_smiles", "reaction", "rxn", "text")
 METRICS = ("r2", "mae", "rmse")
 BH_DATASET = "Buchwald-Hartwig_Ahneman"
 MODEL_MODULES = {
+    "metarf": "benchmark.models.metarf.yield_prediction",
     "yieldbert": "benchmark.models.yieldbert.yield_prediction",
     "ua_gnn": "benchmark.models.ua_gnn.yield_prediction",
     "t5chem": "benchmark.models.t5chem.yield_prediction",
@@ -37,6 +38,7 @@ MODEL_MODULES = {
     "alignreact": "benchmark.models.alignreact.yield_prediction",
 }
 MODEL_DEFAULTS = {
+    "metarf": {"epochs": 20, "train_batch_size": 20, "batch_size": 128},
     "yieldbert": {"epochs": 10, "train_batch_size": 16, "batch_size": 32},
     "ua_gnn": {"epochs": 500, "train_batch_size": 128, "batch_size": 128},
     "t5chem": {"epochs": 100, "train_batch_size": 32, "batch_size": 64},

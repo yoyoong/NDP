@@ -1,5 +1,9 @@
 # External benchmark models
 
+MetaRF additionally supports BH yield prediction and a separate few-observation
+workflow; its DFT catalog, split-specific training, grouping and commands are
+documented in `models/metarf/README.md`.
+
 Each model directory stores necessary upstream source snapshots, licenses, weights
 and provenance. Dataset inputs are shared under `benchmark/data/`. The code uses
 namespace packages without `__init__.py` or `__main__.py`:

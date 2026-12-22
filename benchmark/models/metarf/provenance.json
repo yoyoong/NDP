@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/Nikki0526/MetaRF",
+  "revision": "ac8a4900e58450d01915c3def6b09a2c01878cf4",
+  "data_url": "https://raw.githubusercontent.com/Nikki0526/MetaRF/ac8a4900e58450d01915c3def6b09a2c01878cf4/data/Original_Data_Buchwald_Hartwig_HTE.csv",
+  "dft_sha256": "98e9c1c2d61ad8bbdb624e8b3d09f040ee06b4a306244834f81833dbfdccf760",
+  "license": "No LICENSE file in upstream repository",
+  "paper": "https://doi.org/10.1186/s13321-023-00715-x"
+}

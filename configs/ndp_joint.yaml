@@ -15,7 +15,8 @@ data:
   representation: drfp
   min_task_size: 10
   use_context: true
-  context_percentages: [0, 5, 10, 20]
+  context_type: percentages
+  context_num: [0, 5, 10, 20]
   min_context: 1
   train_only_categorical_vocab: true
   task_batch_size: 1
@@ -53,7 +54,7 @@ training:
   task_batch_size: 1
   gradient_clip_val: 1.0
   cpu_threads: 2
-  validation_context_percentages: [ 0, 1.25, 2.5, 5, 10, 20 ]
+  validation_context_num: [ 0, 1.25, 2.5, 5, 10, 20 ]
   validation_samples: 32
   inverse_probability: 0.25
   unconditional_probability: 0.2

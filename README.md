@@ -7,8 +7,8 @@
 ```text
 train.py                         训练命令行入口
 src/
-  general_yield_prediction.py     随机划分的普通产率预测评估
-  fewshot_yield_prediction.py     OOD 划分的少样本产率预测评估
+  general_yield_prediction.py     random / OOD 划分的不微调产率预测
+  finetune_yield_prediction.py    不同已知样本量下的产率微调评估
   reaction_condition_recommendation.py  联合扩散的离线反应条件推荐评估
   scripts/run_yield_prediction.py    多比例随机划分的独立训练、评估及统计
   recommend.py                   条件生成与推荐入口
@@ -144,7 +144,7 @@ python -m benchmark.yield_prediction_benchmark --model alignreact --mode train-e
 | 配置 | 扩散对象 | 划分与查询 |
 |---|---|---|
 | configs/ndp_yield_random.yaml | 产率 y | 随机划分；给定完整条件 x，生成产率样本，关闭 Context |
-| configs/ndp_yield_ood.yaml | 产率 y | OOD 划分；使用同一任务的少量 Context 实验预测产率 |
+| configs/ndp_yield_finetune.yaml | 产率 y | OOD 预训练；按条数或百分比评估不同已知样本量下的微调效果 |
 | configs/ndp_joint.yaml | 类别条件、连续条件、产率 | 仅OOD 划分；前向预测、给定目标产率生成条件、联合生成 (x,y) |
 
 configs/data.yaml 统一保存数据集列表、划分规则及完整 features 设置；三个模型 YAML 通过 data.data_dir 选择划分，通过 data.representation 选择特征。训练保存的 config.yaml 自动记录所选数据的元数据和实际特征参数。
@@ -195,13 +195,13 @@ Ahneman 原工作簿的预设划分使用专用脚本，可同时指定多个 sp
 
 输出直接放在 data/buchwald_hartwig_ahneman/<split_name>/，包含 train.csv、test.csv、split.json 和 rxnfp/、drfp/、role_aware_morgan/ 下的 train.pt、test.pt。CSV 仅保存反应物、产物、条件和产率；已有 CSV 和有效特征复用，--rebuild-features 仅重建特征。FullCV 不设独立验证集；其余 OOD 划分沿用 test 作为内存中的 val，无重复 val.csv/val.pt。训练和评估将 data.data_dir 指向该目录，并用 data.representation 选择特征即可，例如：
 
-    python train.py --config configs/ndp_yield_ood.yaml --data-dir data/buchwald_hartwig_ahneman/Test1 --representation drfp --gpu 2
+    python train.py --config configs/ndp_yield_finetune.yaml --data-dir data/buchwald_hartwig_ahneman/Test1 --representation drfp --gpu 2
 
 三个模型模板仅保留 data.data_dir、representation 和任务/Context 加载参数。random 模板默认选 Ahneman/Random1 的 role_aware_morgan，两个 OOD 模板默认选 Ahneman/OOD_split_reactants/Halide_Br 的 drfp。特征输入设置来自所选划分的元数据；默认 include_conditions: false，适用于产率与联合条件生成。调整特征参数需要重新运行准备脚本，历史使用 include_conditions: true 的检查点需保留原特征设置。
 训练仅从 train 更新参数。random 按独立 val 选择 EMA checkpoint；若 validation 比例为 0，则不验证、不早停，保存最后一轮 EMA。ood 直接用 test 验证及选择 checkpoint，与所复现的外推实验流程一致，元数据标记 validation_source: test：
 
     python train.py --config configs/ndp_yield_random.yaml --gpu 2 --run-name my-yield-random
-    python train.py --config configs/ndp_yield_ood.yaml --gpu 2
+    python train.py --config configs/ndp_yield_finetune.yaml --gpu 2
     python train.py --config configs/ndp_joint.yaml --gpu 2
 
 `--data-dir` 覆盖配置中的 data.data_dir，目录停在 Random1 或 ood_tag 所在层；`--representation` 选择该目录下已生成的 rxnfp、drfp 或 role_aware_morgan。一次训练命令只训练明确选择的一份划分，例如：
@@ -225,7 +225,7 @@ random 的一个 epoch 会打乱并遍历所有训练行，按 max_target_points
     python train.py --config checkpoints/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_Br/config-joint.yaml \
       --resume --max-epochs 2000 --gpu 2
 
-OOD 产率和 joint 配置在顶层设置 experiment_name，默认分别为 yield_ood 和 joint。例如：
+OOD 产率和 joint 配置可以在顶层设置 experiment_name。例如：
 
 ```yaml
 experiment_name: yield_ood
@@ -303,7 +303,8 @@ data:
   representation: drfp
   min_task_size: 1
   use_context: false
-  context_percentages: [0]
+  context_type: count
+  context_num: [0]
   min_context: 0
   train_only_categorical_vocab: true
   task_batch_size: 1
@@ -379,13 +380,17 @@ train 和 test 必须恰有一侧是非空列表，另一侧省略、null 或 []
 
 准备后，训练和评估都设置 data.data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_Br，再设置所需 representation。分组方式不改变模型要预测的条件列或逐行分子结构输入。默认启用 Context，也可显式关闭。
 
-context_percentages 是一个任务内作为已观测监督的实验比例。训练 episode 先抽取 (x_C,y_C)，再预测与其互斥的 Target；验证和测试也只向模型提供所选 Context 的真实产率，不读取未知 Target 的产率。可以直接通过 model.sample_task(task, context_indices, target_indices, ...) 指定少量已有实验。
+data.context_type 可选 count 和 percentages；data.context_num 是一个任务内的已知实验量列表。count 使用整数条数，例如 [1, 2, 4, 8, 16]；percentages 使用百分比，例如 [1.25, 2.5, 5, 10, 20]，5 表示 5%。百分比换算为最接近的整数，正比例至少取一条。训练 episode 先抽取 (x_C,y_C)，再预测与其互斥的 Target；验证和测试也只向模型提供所选 Context 的真实产率，不读取未知 Target 的产率。可以直接通过 model.sample_task(task, context_indices, target_indices, ...) 指定少量已有实验。
 同一催化剂任务可以包含多个不同底物/产物；这些实验各自保留完整的固定反应结构。
 
 ### 推理时用 Context 做 finetune
 
-`src.fewshot_yield_prediction` 默认不微调，即使保存配置中 `evaluation.finetune: true`，也只有显式传入 `--finetune` 才开启。`--finetune-steps` 等参数只调整微调设置，不会自动开启微调；`--no-finetune` 仍可显式关闭。训练期间验证及 `src/recommend.py` 继续读取各自配置中的 `evaluation.finetune`；random 和 use_context: false 的配置会关闭微调。
-不微调时仍会通过注意力读取已观测 Context，但不更新模型参数。Context 为 0% 时，无论开关是否开启，都跳过微调；`metrics_by_task.csv` 中的 `finetune_applied` 记录实际是否应用。
+`src.general_yield_prediction` 负责 random 和 OOD 划分的不微调预测，始终使用零 Context，关闭微调，忽略配置中的微调开关。`src.finetune_yield_prediction` 只负责正样本量下的微调评估，始终开启临时产率头适应，不再需要 `--finetune`，也不接受 `--no-finetune`。零样本基线请使用 general 入口。
+
+微调样本量从 `data.context_type` / `data.context_num` 读取，可以分别用 `--context-type` / `--context-num` 覆盖。每个反应任务内独立抽样；count 必须是正整数，percentages 必须在 (0,100) 内。条数不会静默截断，每个任务必须在最大微调样本量之外保留至少两条 Target，否则开始预测前报错。
+
+`data.use_context` 只控制预训练是否使用 Context episode。即使检查点按 `use_context: false` 训练，仍可在微调入口使用已知样本适应产率头。`training.validation_context_num` 控制训练期验证的样本量，单位与 data.context_type 一致；新模板默认 [0]，先按零样本验证选择预训练检查点，再比较正样本量的微调效果。训练期验证及 src/recommend.py 继续读取 evaluation.finetune。
+
 新配置使用 model.yield_head: mlp，产率头为 Linear(hidden,hidden) → GELU → Linear(hidden,1)。hidden=128 时，与原 RDNP 的适应 MLP 一样有 16,641 个参数。它直接预测扩散状态中的产率分量，与连续条件/类别输出头独立，没有额外均值或残差分支。流程为：
 
 1. 每个任务、每组 Context 单独复制模型，冻结结构编码器、注意力、连续条件输出和类别输出。
@@ -403,31 +408,26 @@ evaluation:
   finetune_objective: denoising
 ```
 
-这里的 finetune_steps 是推理时局部优化器的更新次数，与 training.max_epochs 独立。训练验证和显式开启微调的独立测试均读取这些超参数，EMA 权重被冻结时也可以适应；Target 标签只在预测结束后计算指标。training.validation_draws 控制验证的 Context 抽样次数，当前 OOD 为 5。此功能适用于 yield 和 joint 模型的前向产率查询。src/recommend.py 也使用适应后的产率头给候选条件评分；连续条件和类别输出头保持冻结。
+这里的 finetune_steps 是推理时局部优化器的更新次数，与 training.max_epochs 独立。训练验证和微调入口均读取这些超参数，EMA 权重被冻结时也可以适应；Target 标签只在预测结束后计算指标。training.validation_draws 控制验证的 Context 抽样次数，当前 OOD 为 5。此功能适用于 yield 和 joint 模型的前向产率查询。src/recommend.py 也使用适应后的产率头给候选条件评分；连续条件和类别输出头保持冻结。
 
-旧线性头检查点仍可加载，缺少 model.yield_head 时按旧结构恢复，保留其原线性适应方式；它不会自动获得新 MLP。新 MLP 和完整反应特征需要重训。少样本评估可显式开启微调并指定独立输出目录，保留已有结果：
+旧线性头检查点仍可加载，缺少 model.yield_head 时按旧结构恢复，保留其原线性适应方式；它不会自动获得新 MLP。新 MLP 和完整反应特征需要重训。微调评估可指定样本量和独立输出目录，保留已有结果：
 
-    python -m src.fewshot_yield_prediction \
+    python -m src.finetune_yield_prediction \
       --config checkpoints/suzuki_miyaura_perera/substrate/config.yaml \
-      --finetune --finetune-steps 100 --finetune-lr 0.001 \
+      --context-type count --context-num 1 2 4 8 --finetune-steps 100 --finetune-lr 0.001 \
       --output-dir outputs/suzuki_miyaura_perera/substrate/finetune-eval --gpu 2
 
-`--no-finetune` 关闭适应；`--finetune-prior-strength` 可覆盖约束强度；`--finetune-objective denoising` 使用传统 q(y_true) 去噪适应做对照。src/recommend.py 支持相同参数，Context 仍通过 --context-rows 指定已观测实验行。
+微调入口始终开启适应；`--finetune-prior-strength` 可覆盖约束强度；`--finetune-objective denoising` 使用传统 q(y_true) 去噪适应做对照。src/recommend.py 保留自己的 --finetune / --no-finetune 开关，Context 仍通过 --context-rows 指定已观测实验行。
 直接调用时传入 `model.sample_task(task, context_indices, target_indices, num_samples=32, finetune=True)`。
 未显式传入的微调步数、学习率、先验和目标从检查点 evaluation_cfg 恢复；命令行参数或 API 显式参数可覆盖。
 
 本次已重训并导出的 Perera OOD 模型使用以下保存配置；线性头的历史配置和检查点仍保留：
 
-    python -m src.fewshot_yield_prediction \
-      --config checkpoints/suzuki_miyaura_perera/substrate/ablation/config.yaml --gpu 2
+    python -m src.finetune_yield_prediction \
+      --config checkpoints/suzuki_miyaura_perera/substrate/ablation/config.yaml \
+      --context-type count --context-num 1 2 4 8 --gpu 2
 
 该运行的产率头有 16,641 个可适应参数，纯产率模式关闭带噪辅助 Context，以保持 Context 与 Target 查询特征的批次行为一致。训练每任务最多监督 384 条 Target、Context 上限 16；该上限仅控制训练 episode，不限制推理时的 Context 数量。训练对照还支持 training.terminal_yield_loss_weight，在同一个去噪器上额外加权最高噪声步的产率损失，默认 0；本次选中模型未启用此项。它不创建独立均值或残差分支。
-
-可用 tests/benchmark_finetune.py 在相同检查点、相同 Context/Target 划分及采样种子下做开关对照；先用 val 选择参数，再固定参数评价 test。例如：
-
-    python tests/benchmark_finetune.py \
-      --config checkpoints/suzuki_miyaura_perera/substrate/config.yaml \
-      --split val --repeats 3 --output-dir outputs/validation/finetune/val-new --gpu 2
 
 finetune 不能保证每个任务和每次 Context 抽样均改善，也不能单独解决预测区间过窄的问题。应根据独立验证集决定是否开启及约束强度。
 
@@ -435,33 +435,58 @@ finetune 不能保证每个任务和每次 Context 抽样均改善，也不能�
 
 ## 评估输出与图片
 
-评估按任务拆成两个命令，同时支持 `python -m src.<任务名>` 和 `python src/<任务名>.py`。随机划分必须使用普通预测入口，OOD 划分必须使用少样本入口，传错划分会报错并提示正确命令。yield 模型及 joint 模型的前向产率查询均可使用。
+评估按是否微调拆成两个命令，同时支持 `python -m src.<命令名>` 和 `python src/<命令名>.py`。两者均支持 random、OOD 划分和 yield/joint 模型的前向产率查询；需要使用与检查点匹配的保存配置。
+
+不微调预测，无论 random 还是 OOD，都使用普通入口：
 
     python -m src.general_yield_prediction \
-      --config checkpoints/buchwald_hartwig_ahneman/Random_split_70_30/Random1/config.yaml --gpu 2
+      --config checkpoints/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_I/config.yaml --gpu 2
 
-    python -m src.fewshot_yield_prediction \
-      --config checkpoints/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_Br/config-yield_ood.yaml \
-      --repeats 5 --context-percentages 0 2.5 5 10 --gpu 2
+按每个任务内的已知实验条数微调：
 
-random 评估默认写入运行输出目录下的 `general_yield_prediction/<test或val>/`。OOD 评估直接写入运行输出目录，例如 `outputs/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_Br/yield_ood/`，不追加命令名或阶段目录；评估阶段仍记录在 `evaluation_metadata.json` 中。`--output-dir` 指定完整结果目录，不再自动追加子目录。文件使用固定名称，重新运行时覆盖同名文件。
+    python -m src.finetune_yield_prediction \
+      --config checkpoints/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_I/config.yaml \
+      --context-type count --context-num 1 2 4 8 16 --gpu 2
 
-| 输出 | 普通产率预测（random） | 少样本产率预测（OOD） |
+按百分比微调：
+
+    python -m src.finetune_yield_prediction \
+      --config checkpoints/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_I/config.yaml \
+      --context-type percentages --context-num 1.25 2.5 5 10 20 --gpu 2
+
+配置示例：
+
+```yaml
+data:
+  use_context: false  # 预训练不提供 Context；微调入口仍可使用下面的样本量。
+  context_type: count
+  context_num: [1, 2, 4, 8, 16]
+training:
+  validation_context_num: [0]
+evaluation:
+  finetune: true
+```
+
+默认输出分别为运行输出目录下的 `general_yield_prediction/<test或val>/` 和 `finetune_yield_prediction/<test或val>/`。`--output-dir` 指定完整结果目录。两种模式使用独立目录，文件名固定，重新运行覆盖同名文件。
+
+| 输出 | 不微调预测（random / OOD） | 不同样本量的微调预测 |
 |---|---|---|
-| predictions.csv | 全部评估行的真实值、预测均值、标准差、区间及重复数；无空的任务/Context 列 | 按任务和 Context 档位保存相同预测信息 |
-| metrics.csv | 所有评估行的单行总体指标 | 不生成 |
-| metrics_by_task.csv | 不生成 | 合并重复预测后的逐任务、逐 Context 指标 |
-| metrics_summary.csv | 不生成 | 每个 Context 档位合并全部任务的测试行，统一计算 R²、MAE、RMSE 及不确定性指标；不再输出任务间 `*_std` |
-| contexts.csv | 不生成 | 每次重复实际观测的实验行号、条件和产率 |
-| evaluation_metadata.json | 检查点哈希、配置、采样及聚合口径 | 另外记录 Context 档位和临时微调参数 |
-| predicted_vs_true.png / .pdf | 一张整体真实值—预测值图 | 每行一个任务、每列一个 Context 档位；每八个任务分页，最后一页末行追加全部测试目标的汇总散点及整体 R²、MAE、RMSE |
-| Context 对比图 | 不生成 | context_size_vs_r2、context_size_vs_error、uncertainty_vs_context_size，各保存 PNG/PDF；仅一个档位时省略曲线 |
+| predictions.csv | 全部评估行的真实值、预测均值、标准差、区间及重复数；无任务/Context 列 | 按任务和 context_num 档位保存预测信息、context_type、实际 context_size 和 actual_context_percentage |
+| metrics.csv | 全部评估行的单行总体指标 | 不生成 |
+| metrics_by_task.csv | 不生成 | 合并重复预测后的逐任务、逐样本量指标 |
+| metrics_summary.csv | 不生成 | 每个 context_num 档位合并所有任务的测试目标，统一计算 R²、MAE、RMSE 及不确定性指标 |
+| contexts.csv | 不生成 | 每次重复实际用于适应的实验行号、条件、产率和样本量 |
+| evaluation_metadata.json | 检查点哈希、配置、采样及聚合口径 | 另外记录实际 context_type、context_num 和临时微调参数 |
+| predicted_vs_true.png / .pdf | random 和 OOD 均为一张全部测试点的整体图，不分 task | 每行一个任务、每列一个样本量；每八个任务分页，末页追加全部测试目标的汇总行 |
+| 样本量对比图 | 不生成 | finetune_samples_vs_r2、finetune_samples_vs_error、uncertainty_vs_finetune_samples，各保存 PNG/PDF；仅一个档位时省略曲线 |
 
-两类预测均先按任务、Context 和实验 row_id 合并各次重复的预测样本，再计算 R²、MAE、RMSE 及不确定性指标，不把逐次 R² 的均值当作主结果。`--repeats` 覆盖 evaluation.repeats。普通预测始终使用空 Context、关闭微调；少样本预测默认使用检查点的 validation Context 档位，也可用 `--context-percentages` 覆盖。支持单独评估 0% Context 基线；正比例需要检查点启用 Context。同一次重复的各档位共用最大 Context 的补集作为 Target，预测时不读取 Target 标签。
+两类预测均先按任务、样本量和实验 row_id 合并各次重复的预测样本，再计算指标。微调汇总按样本量统一计算整体 R²，不对任务 R² 取平均。`--repeats` 覆盖 evaluation.repeats。
 
-不同重复的 Target 可以不同，`n_repeats` 记录每行实际参与合并的次数。标准差和区间来自各次扩散样本的经验混合分布，包含单次扩散和 Context 选择之间的变化，区间水平读取 evaluation.interval_level。已移除重复的 metrics.json、yield_predictions 图片别名、逐次指标兼容表及重复预测列；普通预测也不再输出空 Context 表和单点 Context 曲线。已有历史结果不会自动清理。
+同一次微调重复内，各档位共用最大微调样本集合的补集作为 Target，微调时只读取选中样本的标签，不读取 Target 标签。不同重复的 Target 可以不同，n_repeats 记录每行实际参与合并的次数。标准差和区间来自实际重复中扩散样本的经验混合分布，包含扩散和已知样本选择之间的变化。
 
-## NDP 多比例随机划分实验
+历史保存配置中的 data.context_percentages、training.validation_context_percentages 和检查点仍可读取，加载时转换为新字段。历史零样本配置用于微调时，需要通过 --context-type / --context-num 指定正样本量。旧命令 src.fewshot_yield_prediction 和模板 ndp_yield_ood.yaml 已分别更名，不再作为入口提供。已有历史结果不会自动改写或清理。
+
+## NDP 批量划分实验
 
 先使用 `configs/data.yaml` 准备数据，再运行批量脚本。默认数据集和特征来自训练模板的 `data.data_dir` 和 `data.representation`，比例列表与首个划分种子来自数据准备配置。当前默认是 Ahneman、Role-aware Morgan，70/30、50/50、30/70、20/80、10/90、5/95 六种比例，每种使用 seed 42–46 对应的 5 份独立划分，共训练 30 个模型。
 
@@ -483,6 +508,29 @@ python -m src.scripts.run_yield_prediction --aggregate-only
 默认输出为 `outputs/ndp_random_splits/<dataset>/<representation>/`，可用 `--output-dir` 修改。每种比例、每次运行分别保存配置、检查点和评估图表；根目录 `metrics.csv` 保存各次 R²/MAE/RMSE，`summary.csv` 保存按比例等权计算的 `r2_mean/std`、`mae_mean/std`、`rmse_mean/std`。标准差使用总体标准差（`ddof=0`），MAE/RMSE 与普通产率评估一致，单位为 0–1 产率；换算为百分点时，均值和标准差都乘 100。运行过程中逐次更新统计，`n_runs`、`expected_runs` 和 `complete` 标明是否完成 5 次；完成后每组为 `n_runs=5`。
 
 每次普通运行都清理该输出目录内脚本生成的旧运行目录、检查点、评估结果和汇总表，然后按当前配置从头训练全部任务，直接覆盖实验记录；不会检查新旧配置是否一致，也不会跳过已完成任务或自动续训。改变比例或运行次数时，旧任务的结果也会清理。`--resume` 仅作为兼容参数保留，行为同样是覆盖重跑。`--dry-run` 不修改已有结果，`--aggregate-only` 只读取完整任务并重新计算汇总。
+
+同一输出目录一次只允许一个批量任务运行，锁覆盖清理、训练、评估和汇总；重复启动会在清理前报错。并行使用不同 GPU 时，请分别指定不同的 `--output-dir`；GPU 编号不会自动改变默认输出目录。
+
+同一个脚本也支持 13 种 Ahneman 命名划分：Halide_Br、Halide_Cl、Halide_I、Pyridyl、Nonpyridyl、Test1–Test4、Plate1–Plate3、Plate2_new。使用 `--splits`（也可写 `--split-name`）选择，与 `--ratios` 互斥；`all` 单独使用时展开为这 13 种划分。名称不区分大小写，`"Halide Br"` 与 `Halide_Br` 等价，重复名称只运行一次。
+
+```bash
+# 检查全部 13 种划分及 DRFP 特征，然后批量训练并预测
+python -m src.scripts.run_yield_prediction --splits all --representation drfp --gpu 3 --dry-run
+python -m src.scripts.run_yield_prediction --splits all --representation drfp --gpu 3
+
+# 只运行选中的划分，每个划分独立训练一次
+python -m src.scripts.run_yield_prediction \
+  --splits "Halide Br" Halide_Cl Halide_I Pyridyl Nonpyridyl \
+  Test1 Test2 Test3 Test4 Plate1 Plate2 Plate3 Plate2_new \
+  --representation drfp --runs 1 --gpu 3
+
+# 从完整命名划分实验重新汇总
+python -m src.scripts.run_yield_prediction --splits all --representation drfp --aggregate-only
+```
+
+命名划分优先读取 `data/buchwald_hartwig_ahneman/<split_name>/`，五种底物划分也兼容旧的 `OOD_split_reactants/<split_name>/`。运行前检查所有选中划分的元数据、train/test CSV 和所选特征，不要求单独的 val 文件。缺失时先使用 `python -m src.data.prepare_buchwald_hartwig_ahneman --split-name <名称>` 准备；不会在批量训练过程中生成数据。
+
+每个命名划分直接使用已准备的实验行，默认只训练和预测 1 次；因此 `--splits all` 默认训练 13 个模型。`--start-seed` 可覆盖训练种子，默认来自数据准备配置（当前为 42）。只有显式设置 `--runs` 大于 1 时才使用连续的训练和采样种子重复运行，同一个命名划分的成员始终不变。验证沿用这些 OOD 划分的 `val=test` 设置，预测入口始终不微调。默认输出为 `outputs/ndp_named_splits/buchwald_hartwig_ahneman/<representation>/`，各划分分别保存配置、权重和预测结果；`metrics.csv` 和 `summary.csv` 使用 `split` 列记录划分名称，并按划分统计 R²/MAE/RMSE 的均值和总体标准差，单次运行时标准差为 0。
 
 ## Perera/substrate 消融实验
 

@@ -18,6 +18,7 @@ if __name__ == "__main__":
 
 import torch
 from torch.utils.data import DataLoader, Dataset
+from src.data.context import configured_context
 
 from ..util.artifacts import ROOT as PROJECT_DIR
 from ..util.utils import lightning_imports
@@ -259,10 +260,7 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     else:
         data.setdefault("use_context", True)
     if not data["use_context"]:
-        resolved.setdefault("evaluation", {})["finetune"] = False
-        data["context_percentages"] = [0.0]
         data["min_context"] = 0
-        resolved.setdefault("training", {})["validation_context_percentages"] = [0.0]
     data.setdefault("processor", spec["processor"])
     if "yield_column" in spec:
         data.setdefault("yield_column", spec["yield_column"])
@@ -281,18 +279,17 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
         "task_core_strategy",
         spec.get("task_core_strategy", "reaction"),
     )
-    if "context_percentages" not in data and "context_ratios" in data:
-        data["context_percentages"] = [
-            100.0 * float(value) for value in data["context_ratios"]
-        ]
     if not data.get("task_fields") or isinstance(data["task_fields"], str):
         raise ValueError("data.task_fields must be a nonempty list of column names")
-    data.setdefault("context_percentages", [0.0, 5.0, 10.0, 20.0])
     data.setdefault("min_context", 1)
-    if data["use_context"]:
-        resolved.setdefault("training", {}).setdefault(
-            "validation_context_percentages", list(data["context_percentages"]),
-        )
+    kind, values = configured_context(resolved)
+    _, validation_values = configured_context(resolved, validation=True)
+    data.update(context_type=kind, context_num=values)
+    training = resolved.setdefault("training", {})
+    training["validation_context_num"] = validation_values
+    for key in ("context_percentages", "context_ratios"):
+        data.pop(key, None)
+    training.pop("validation_context_percentages", None)
     paths = resolved.setdefault("paths", {})
     paths.setdefault("raw_data", str(spec["raw_data"]))
     if spec.get("predefined_split_files") is not None:
@@ -369,14 +366,13 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def context_percentages(config: Mapping[str, Any], section: str = "data") -> List[float]:
-    """Resolve the Context percentages sampled during episodic training."""
+    """Legacy percentage-only API; count callers use configured_context."""
     if config["data"].get("split_method") == "random" or not config["data"].get("use_context", True):
         return [0.0]
-    values = config.get(section, {}).get("context_percentages", config["data"].get("context_percentages", []))
-    percentages = [float(value) for value in values]
-    if not percentages or any(not 0.0 <= value < 100.0 for value in percentages):
-        raise ValueError(f"{section}.context_percentages must contain values in [0, 100)")
-    return percentages
+    kind, values = configured_context(config, validation=section == "training")
+    if kind != "percentages":
+        raise ValueError("Count-based Context cannot be represented by a task-independent percentage")
+    return values
 
 
 def _normalise_name(value: str) -> str:

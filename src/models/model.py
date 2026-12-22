@@ -9,6 +9,7 @@ from torch import nn
 from .attention import JointDenoiser
 from .diffusion import GaussianDiffusion, categorical_q_sample, categorical_step
 from .adaptation import adapt_yield_head, finetune_options
+from src.data.context import context_levels, context_size
 
 
 class NeuralDiffusionProcess(nn.Module):
@@ -16,13 +17,15 @@ class NeuralDiffusionProcess(nn.Module):
 
     def __init__(self, model_cfg, diffusion_cfg, training_cfg, vocab_sizes,
                  categorical_names, continuous_dim, rxnfp_dim, context_ratios=(0.0,),
-                 min_context=1, evaluation_cfg=None, feature_metadata=None, preprocessing=None):
+                 min_context=1, evaluation_cfg=None, feature_metadata=None, preprocessing=None,
+                 context_type="percentages", context_num=None):
         super().__init__()
         self.hparams = deepcopy(dict(model_cfg=dict(model_cfg), diffusion_cfg=dict(diffusion_cfg),
             training_cfg=dict(training_cfg), vocab_sizes=dict(vocab_sizes), categorical_names=list(categorical_names),
             continuous_dim=continuous_dim, rxnfp_dim=rxnfp_dim, context_ratios=list(context_ratios),
             min_context=min_context, evaluation_cfg=dict(evaluation_cfg or {}),
-            feature_metadata=feature_metadata, preprocessing=preprocessing))
+            feature_metadata=feature_metadata, preprocessing=preprocessing,
+            context_type=context_type, context_num=context_num))
         self.mode = diffusion_cfg.get("mode", "yield")
         if self.mode not in {"yield", "joint"}:
             raise ValueError("diffusion.mode must be yield or joint")
@@ -33,6 +36,9 @@ class NeuralDiffusionProcess(nn.Module):
         self.context_ratios, self.min_context = list(context_ratios), min_context
         if not self.context_ratios or any(not 0 <= p < 1 for p in self.context_ratios):
             raise ValueError("Require context ratios in [0,1)")
+        self.context_type = context_type
+        self.context_num = context_levels(context_type, context_num if context_num is not None
+                                          else [100 * p for p in context_ratios])
         self.training_cfg = dict(training_cfg)
         self.task_shift_std = float(training_cfg.get("task_shift_std",0.0))
         if not math.isfinite(self.task_shift_std) or self.task_shift_std < 0:
@@ -42,6 +48,8 @@ class NeuralDiffusionProcess(nn.Module):
             raise ValueError("terminal_yield_loss_weight must be finite and nonnegative")
         self.preprocessing = deepcopy(preprocessing)
         self.validation_context_percentages = training_cfg.get("validation_context_percentages", [0])
+        self.validation_context_num = context_levels(context_type, training_cfg.get(
+            "validation_context_num", self.validation_context_percentages))
         self.validation_seed = int(training_cfg.get("validation_seed", 42))
         self.diffusion = GaussianDiffusion(**{k:v for k,v in diffusion_cfg.items()
             if k in {"steps", "beta_start", "beta_end", "schedule", "prediction_type"}})
@@ -171,8 +179,8 @@ class NeuralDiffusionProcess(nn.Module):
     def training_task_loss(self,task):
         n=len(task["y"])
         permutation=torch.randperm(n,device=self.device)
-        ratio=self.context_ratios[int(torch.randint(len(self.context_ratios),(1,)))]
-        k=min(self.max_context,max(self.min_context,round(n*ratio)),n-1) if ratio>0 else 0
+        level=self.context_num[int(torch.randint(len(self.context_num),(1,)))]
+        k=min(self.max_context,context_size(n,level,self.context_type,self.min_context),n-1)
         if self.training and k and self.task_shift_std:
             # Original RDNP episode augmentation: C and T share the same shift.
             # Keep empty-Context episodes on the real response distribution.

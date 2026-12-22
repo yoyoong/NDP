@@ -1,4 +1,4 @@
-# Yield diffusion with explicit OOD splits.seed: 42
+# Yield pretraining and evaluation with different fine-tune sample sizes.
 seed: 2026
 logging:
   wandb:
@@ -7,13 +7,14 @@ logging:
     name: buchwald_hartwig_ahneman.ood-reactants.yield
     mode: online
 
-experiment_name: drfp.context_0
+experiment_name: role_aware_morgan.context_0
 data:
-  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/Halide_I
-  representation: drfp # rxnfp/drfp/role_aware_morgan
+  data_dir: /home/hongyuyang_cluster/project/NDP/data/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_I
+  representation: role_aware_morgan # rxnfp/drfp/role_aware_morgan
   min_task_size: 10
   use_context: false
-  context_percentages: [0] # [0, 1.25, 2.5, 5, 10, 20]
+  context_type: count # count: experiments per task; percentages: percent per task
+  context_num: [1, 2, 4, 8, 16] # percentages example: [1.25, 2.5, 5, 10, 20]
   min_context: 1
   train_only_categorical_vocab: true
   task_batch_size: 1
@@ -25,7 +26,7 @@ model:
   num_heads: 4
   layers: 3
   condition_embedding_dim: 64
-  dropout: 0.0
+  dropout: 0.1
   target_attention: false
   auxiliary_context: false
   auxiliary_fraction: 0.5
@@ -45,40 +46,40 @@ training:
   patience: null
   log_every_n_steps: 1
   enable_progress_bar: true
-  lr: 0.00001
+  lr: 0.0001
   weight_decay: 0.0001
-  ema_decay: 0
+  ema_decay: 0.0
   max_target_points: 384 # 删除
   max_context_points: 16 # 删除
   task_batch_size: 1
   gradient_clip_val: 1.0
   cpu_threads: 2
-  validation_context_percentages: [0] # [0, 1.25, 2.5, 5, 10, 20]
-  validation_samples: 32
+  validation_context_num: [0] # Select pretrained weights without fine-tuning.
+  validation_samples: 16
   validation_draws: 5
   inverse_probability: 0.25
   unconditional_probability: 0.2
-  yield_loss_weight: 1.0
+  yield_loss_weight: 0.0
   continuous_loss_weight: 1.0
   categorical_loss_weight: 1.0
-  terminal_yield_loss_weight: 0.0
+  terminal_yield_loss_weight: 1.0
   validation_seed: 2026
   validation_aggregation: predictions
   seed: 42
   task_shift_std: 0.0
 
 evaluation:
-  finetune: false
+  finetune: true
   finetune_steps: 100
   finetune_lr: 0.001
   finetune_prior_strength: 0.001
   finetune_objective: denoising
   cuda_visible_devices: '2'
   repeats: 5
-  num_samples: 32
-  sample_batch_size: 32
+  num_samples: 64
+  sample_batch_size: 8
   query_batch_size: 512
-  sampling_steps: 2
+  sampling_steps: 20
   device: auto
   interval_level: 0.95
   variance_floor: 0.0001

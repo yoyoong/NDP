@@ -39,7 +39,7 @@ class PrepareDataTests(unittest.TestCase):
         return summaries, encoder.call_count
 
     def consumer(self, directory, representation="drfp", minimum=1):
-        config = load_config(PROJECT_DIR / "configs" / "ndp_yield_random.yaml")
+        config = load_config(PROJECT_DIR / "configs" / "yield_predict.yaml")
         config["seed"] = 2026  # Model RNG must not change prepared membership.
         config["data"].update(data_dir=str(directory), representation=representation, min_task_size=minimum)
         return config

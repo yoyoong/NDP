@@ -18,7 +18,8 @@ import pandas as pd
 import torch
 from tqdm import tqdm
 
-from .data.dataset import ReactionTaskDataModule, resolve_dataset_config, context_percentages
+from .data.dataset import ReactionTaskDataModule, resolve_dataset_config
+from src.data.context import configured_context, context_levels, context_size
 from .models.model import NeuralDiffusionProcess
 from .models.adaptation import finetune_options
 from .metrics.regression import point_regression_metrics, regression_metrics
@@ -111,9 +112,12 @@ def preprocessing(data):
 
 
 def build_model(config,data):
+    kind, levels = configured_context(config)
+    if not config["data"].get("use_context", True) or config["data"]["split_method"] == "random":
+        levels = [0]
     return NeuralDiffusionProcess(config["model"],config["diffusion"],config["training"],data.vocab_sizes,
         config["data"]["categorical_conditions"],data.continuous_dim,data.feature_dim,
-        context_ratios=[p/100 for p in context_percentages(config)],
+        context_type=kind, context_num=levels,
         min_context=int(config["data"].get("min_context",1)),evaluation_cfg=config["evaluation"],
         feature_metadata=data.feature_metadata,preprocessing=preprocessing(data))
 
@@ -438,15 +442,17 @@ def train_epoch(model, tasks, optimizer, ema, *, random_split, task_batch_size,
 
 
 # Shared disjoint Context/Target evaluation protocol.
-DEFAULT_CONTEXT_PERCENTAGES=(0.0,1.25,2.5,5.0,10.0)
-
-
 def stable_seed(seed,task_id,repeat):
     return int(hashlib.sha256(f"{seed}:{task_id}:{repeat}".encode()).hexdigest()[:8],16)
 
 
 def context_count(count,percentage,minimum):
-    return min(max(minimum,round(count*percentage/100)),count-1) if percentage>0 else 0
+    return context_size(count,percentage,"percentages",minimum)
+
+
+def model_context_settings(model):
+    return getattr(model,"context_type","percentages"), getattr(
+        model,"validation_context_num",getattr(model,"validation_context_percentages",[0]))
 
 
 def move_task_to_device(task,device):
@@ -456,22 +462,23 @@ def move_task_to_device(task,device):
 
 
 @torch.no_grad()
-def evaluate_task(model,task,percentages,*,repeats,num_samples,sampling_steps,eta,seed,
+def evaluate_task(model,task,levels,*,repeats,num_samples,sampling_steps,eta,seed,
                   sample_batch_size=None,interval_level=.95,variance_floor=1e-4,
                   finetune=False,finetune_steps=None,finetune_lr=None,finetune_prior_strength=None,
-                  finetune_objective=None):
+                  finetune_objective=None,context_type="percentages"):
     adaptation=finetune_options(dict(finetune=finetune,finetune_steps=finetune_steps,finetune_lr=finetune_lr,
                                    finetune_prior_strength=finetune_prior_strength,
                                    finetune_objective=finetune_objective),model=model)
     if repeats<1 or num_samples<1:raise ValueError("repeats and num_samples must be positive")
-    percentages=list(map(float,percentages))
-    if not percentages or len(set(percentages))!=len(percentages) or any(not 0<=p<100 for p in percentages):
-        raise ValueError("Context percentages must be distinct values in [0,100)")
+    levels=context_levels(context_type,levels)
     if not 0<interval_level<1 or variance_floor<=0:raise ValueError("Invalid interval/variance settings")
     device=task["y"].device
     n=len(task["y"])
-    sizes=[context_count(n,p,model.min_context) for p in percentages]
-    if n-max(sizes)<2:raise ValueError("Need at least two held-out target points")
+    sizes=[context_size(n,p,context_type,model.min_context) for p in levels]
+    required=2 if any(levels) else 1
+    if n-max(sizes)<required:
+        raise ValueError(f"Task {task['task_id']}: context_num={levels} ({context_type}) "
+                         f"must leave at least {required} held-out target points out of {n} experiments")
     devices=[device.index if device.index is not None else torch.cuda.current_device()] if device.type=="cuda" else []
     rows=[]
     for repeat in range(repeats):
@@ -479,7 +486,7 @@ def evaluate_task(model,task,percentages,*,repeats,num_samples,sampling_steps,et
         permutation=np.random.default_rng(runseed).permutation(n)
         ti=torch.tensor(permutation[max(sizes):],device=device,dtype=torch.long)
         truth=task["y"][ti,0].cpu().numpy()
-        for percentage,size in zip(percentages,sizes):
+        for level,size in zip(levels,sizes):
             ci=torch.tensor(permutation[:size],device=device,dtype=torch.long)
             with torch.random.fork_rng(devices=devices):
                 torch.random.default_generator.manual_seed(runseed+1)
@@ -487,7 +494,10 @@ def evaluate_task(model,task,percentages,*,repeats,num_samples,sampling_steps,et
                 samples=model.sample_task(task,ci,ti,num_samples,sampling_steps=sampling_steps,
                     eta=eta,sample_batch_size=sample_batch_size,**adaptation).float().cpu().numpy().astype(np.float64)
             if not np.isfinite(samples).all():raise FloatingPointError("Nonfinite predictions")
-            rows.append({"context_repeat":repeat,"context_percentage":percentage,"context_size":size,
+            actual_percentage=100.*size/n
+            rows.append({"context_repeat":repeat,"context_type":context_type,"context_num":level,
+                "context_percentage":level if context_type=="percentages" else actual_percentage,
+                "actual_context_percentage":actual_percentage,"context_size":size,
                 "finetune_applied":finetune and size>0,
                 "context_indices":ci.cpu(),"target_indices":ti.cpu(),"truth":truth,"samples":samples,
                 "sample_boundary_fraction":float(((samples==0)|(samples==1)).mean()),
@@ -496,25 +506,38 @@ def evaluate_task(model,task,percentages,*,repeats,num_samples,sampling_steps,et
 
 
 def evaluate(model, tasks, config, *, split="test", num_samples=None, sampling_steps=None,
-             repeats=None, context_percentages=None, return_details=False, verbose=False):
+             repeats=None, context_num=None, context_type=None, context_percentages=None,
+             return_details=False, verbose=False):
     """Return predictions and scores AFTER repeat averaging.
 
-    ``return_details`` additionally returns per-repeat metrics and Context rows.
-    Sampling still goes through the unchanged evaluate_task protocol, using the
-    same Context selections, seed, sample count, adaptation and reverse process.
+    ``context_num`` describes counts or percentages per task. ``return_details``
+    additionally returns per-repeat metrics and the actual observed rows.
+    All levels share targets outside the largest observed set in each repeat.
     """
     settings = config["evaluation"]
     num_samples = int(settings.get("num_samples", 32)) if num_samples is None else num_samples
     sampling_steps = int(settings.get("sampling_steps", 20)) if sampling_steps is None else sampling_steps
     repeats = int(settings.get("repeats", 1)) if repeats is None else repeats
-    percentages = model.validation_context_percentages if context_percentages is None else context_percentages
+    default_type, default_levels = model_context_settings(model)
+    if context_percentages is not None:
+        if context_num is not None or context_type not in {None,"percentages"}:
+            raise ValueError("Use context_num/context_type instead of mixing legacy percentages")
+        context_type, context_num = "percentages", context_percentages
+    kind = default_type if context_type is None else context_type
+    levels = context_levels(kind, default_levels if context_num is None else context_num)
     interval = float(settings.get("interval_level", .95))
     variance_floor = float(settings.get("variance_floor", 1e-4))
     predictions, metrics, contexts, summaries = [], [], [], []
+    # Fail before any model adaptation if a requested count does not fit a task.
+    required=2 if any(levels) else 1
+    for original in tasks:
+        if len(original["y"])-max(context_size(len(original["y"]),v,kind,model.min_context) for v in levels)<required:
+            raise ValueError(f"Task {original['task_id']}: context_num={levels} ({kind}) "
+                             f"must leave at least {required} held-out target points")
     for original in tasks:
         task = move_task_to_device(original, model.device)
         rows = evaluate_task(
-            model, task, percentages,
+            model, task, levels, context_type=kind,
             repeats=repeats, num_samples=num_samples, sampling_steps=sampling_steps, eta=0,
             seed=int(config["seed"]) + 10000,
             sample_batch_size=int(settings.get("sample_batch_size", 8)),
@@ -524,7 +547,8 @@ def evaluate(model, tasks, config, *, split="test", num_samples=None, sampling_s
         for row in rows:
             info = {
                 "task_id": task["task_id"], "task_label": task.get("task_label", task["task_id"]),
-                **{key: row[key] for key in ("context_repeat", "context_percentage", "context_size")},
+                **{key: row[key] for key in ("context_repeat", "context_type", "context_num",
+                    "context_percentage", "actual_context_percentage", "context_size")},
             }
             metrics.append({
                 **info, "repeat": row["context_repeat"], "finetune_applied": row["finetune_applied"],
@@ -539,7 +563,7 @@ def evaluate(model, tasks, config, *, split="test", num_samples=None, sampling_s
                 })
             if verbose:
                 print(f"{task['task_id']} repeat={row['context_repeat']} "
-                      f"context={row['context_percentage']:g}% (K={row['context_size']}): "
+                      f"fine-tune samples={row['context_num']:g} ({kind}; K={row['context_size']}): "
                       f"R2={row['r2']:.4f} MAE={row['mae']:.4f} RMSE={row['rmse']:.4f} "
                       f"boundary={row['sample_boundary_fraction']:.1%}")
         task_predictions, task_summary = aggregate_task_predictions(original, rows, interval, variance_floor)
@@ -553,58 +577,59 @@ def evaluate(model, tasks, config, *, split="test", num_samples=None, sampling_s
     return result
 
 
-def run_yield_prediction(args, *, fewshot):
+def run_yield_prediction(args, *, finetune):
     """Share sampling and provenance while keeping the two task reports distinct."""
     from src.metrics.reporting import (
-        make_general_yield_plots, make_fewshot_yield_plots, write_yield_tables,
+        make_general_yield_plots, make_finetune_yield_plots, write_yield_tables,
     )
     from src.util.utils import seed_everything, save_json
 
-    task_name = "fewshot_yield_prediction" if fewshot else "general_yield_prediction"
+    task_name = "finetune_yield_prediction" if finetune else "general_yield_prediction"
     config = configuration(args.config)
-    random_split = config["data"]["split_method"] == "random"
-    if random_split == fewshot:
-        command = "general_yield_prediction" if random_split else "fewshot_yield_prediction"
-        raise ValueError(f"This split requires python -m src.{command}; use its saved training config")
+    if finetune:
+        kind, levels = configured_context(config)
+        kind = getattr(args,"context_type",None) or kind
+        supplied = getattr(args,"context_num",None)
+        levels = context_levels(kind,levels if supplied is None else supplied,positive=True)
+    else:
+        kind, levels = "count", [0]
     torch.set_num_threads(4)
     device = "cpu" if args.cpu or not torch.cuda.is_available() else "cuda"
     config, data, model = load_run(args.config, args.checkpoint, device)
-    for key in ("repeats", "num_samples", "sampling_steps", "finetune", "finetune_steps", "finetune_lr",
+    for key in ("repeats", "num_samples", "sampling_steps", "finetune_steps", "finetune_lr",
                 "finetune_prior_strength", "finetune_objective"):
         value = getattr(args, key, None)
         if value is not None:
             config["evaluation"][key] = value
     settings = config["evaluation"]
-    if fewshot:
-        percentages = getattr(args, "context_percentages", None)
-        percentages = list(map(float, model.validation_context_percentages if percentages is None else percentages))
-        if any(p > 0 for p in percentages) and not config["data"].get("use_context", True):
-            raise ValueError("Positive Context levels require an OOD checkpoint trained with Context")
-    else:
-        percentages = [0.0]
-        settings["finetune"] = False
+    settings["finetune"] = finetune
     adaptation = finetune_options(settings, model=model)
-    checkpoint = Path(args.checkpoint or settings["checkpoint"])
+    checkpoint = Path(args.checkpoint or settings["checkpoint"]).expanduser().resolve()
+    # Record provenance before sampling; the path may be removed or replaced
+    # while the already-loaded model is producing predictions.
+    checkpoint_digest = hashlib.sha256()
+    with checkpoint.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            checkpoint_digest.update(chunk)
     print(f"Task={task_name}; checkpoint={checkpoint.resolve()}; device={device}", flush=True)
-    print(f"Context levels={percentages}; repeats={settings.get('repeats', 1)}; finetune={adaptation['finetune']}", flush=True)
+    print(f"context_type={kind}; context_num={levels}; repeats={settings.get('repeats', 1)}; finetune={finetune}", flush=True)
     seed_everything(int(config["seed"]))
     predictions, by_task, _, contexts = evaluate(
         model, data.tasks[args.split], config, split=args.split,
-        context_percentages=percentages, return_details=True,
+        context_num=levels, context_type=kind, return_details=True,
     )
     default_output = Path(config["paths"]["output_dir"])
-    if not fewshot:
-        default_output = default_output / task_name / args.split
+    default_output = default_output / task_name / args.split
     output = local_path(args.output_dir or default_output)
     output.mkdir(parents=True, exist_ok=True)
-    summary = write_yield_tables(predictions, by_task, contexts, output, fewshot=fewshot,
+    summary = write_yield_tables(predictions, by_task, contexts, output, finetune=finetune,
                                  variance_floor=float(settings.get("variance_floor", 1e-4)))
     split_info = data.summary()
     metadata = {
         "task": task_name, "mode": model.mode, "split": args.split,
         "checkpoint": str(checkpoint.resolve()),
-        "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
-        "config": config, "context_percentages": percentages,
+        "checkpoint_sha256": checkpoint_digest.hexdigest(),
+        "config": config, "context_type": kind, "context_num": levels,
         "repeats": int(settings.get("repeats", 1)), "num_samples": int(settings.get("num_samples", 32)),
         "sampling_steps": int(settings.get("sampling_steps", 20)), "eta": 0,
         "sample_batch_size": int(settings.get("sample_batch_size", 8)),
@@ -615,16 +640,17 @@ def run_yield_prediction(args, *, fewshot):
         "prediction_type": model.diffusion.prediction_type, "context_adaptation": adaptation,
         "aggregation": "Pool predictive samples from available repeats per task/context/row_id before scoring.",
         "uncertainty_aggregation": "Empirical mixture of predictive samples, including between-Context variation.",
-        "summary_aggregation": "All evaluated rows pooled per Context level after repeat pooling." if fewshot else "All evaluated rows.",
-        "fixed_targets": "Across Context levels within each repeat; may differ across repeats." if fewshot else "All evaluated rows in every repeat.",
+        "summary_aggregation": "All evaluated rows pooled per fine-tune sample level after repeat pooling." if finetune else "All evaluated rows.",
+        "fixed_targets": "Across fine-tune sample levels within each repeat; may differ across repeats." if finetune else "All evaluated rows in every repeat.",
+        "context_unit": "Experiments per reaction task",
         "data_split": {key: split_info[key] for key in (
             "validation_source", "validation_sampling_unit", "train_validation_overlap_rows",
             "train_test_overlap_rows", "validation_test_overlap_rows",
         )},
     }
     save_json(metadata, output / "evaluation_metadata.json")
-    if fewshot:
-        make_fewshot_yield_plots(predictions, by_task, output)
+    if finetune:
+        make_finetune_yield_plots(predictions, by_task, output)
     else:
         make_general_yield_plots(predictions, summary, output)
     print(summary.to_string(index=False), flush=True)
@@ -641,12 +667,13 @@ def validation(model,tasks,config,on_task=None):
     """
     settings=config["evaluation"]
     aggregation=config["training"].get("validation_aggregation","predictions")
+    kind, levels=model_context_settings(model)
     pooled={}
     with torch.no_grad():
         if on_task is not None:on_task(0,len(tasks))
         for index,task in enumerate(tasks,1):
             task=move_task_to_device(task,model.device)
-            rows=evaluate_task(model,task,model.validation_context_percentages,
+            rows=evaluate_task(model,task,levels,context_type=kind,
                 repeats=int(config["training"].get("validation_draws",1)),
                 num_samples=int(config["training"].get("validation_samples",8)),
                 sampling_steps=int(settings.get("sampling_steps",20)),eta=0,
@@ -655,12 +682,12 @@ def validation(model,tasks,config,on_task=None):
                 predictions, _ = aggregate_task_predictions(task, rows,
                     float(settings.get("interval_level", .95)), float(settings.get("variance_floor", 1e-4)))
                 for row in predictions:
-                    truth, means = pooled.setdefault((row["context_percentage"], None), ([], []))
+                    truth, means = pooled.setdefault((row["context_num"], None), ([], []))
                     truth.append(row["true_yield"])
                     means.append(row["prediction_mean"])
             else:
                 for row in rows:
-                    truth, means = pooled.setdefault((row["context_percentage"], row["context_repeat"]), ([], []))
+                    truth, means = pooled.setdefault((row["context_num"], row["context_repeat"]), ([], []))
                     truth.extend(row["truth"])
                     means.extend(row["samples"].mean(axis=0))
             if on_task is not None:on_task(index,len(tasks))
