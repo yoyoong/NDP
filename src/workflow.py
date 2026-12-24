@@ -29,9 +29,29 @@ from .util.utils import lightning_imports, load_config, save_config
 
 
 # Run configuration, preprocessing, and checkpoint loading.
-def configuration(path,mode=None,*,for_training=False,data_dir=None,representation=None):
+def prediction_config(config):
+    """Keep saved run inputs while discarding supervision/adaptation settings."""
+    config=deepcopy(config)
+    data=config.get("data",{})
+    for key in list(data):
+        if key in {"use_context","min_context"} or key.startswith("context_"):
+            data.pop(key)
+    training=config.get("training",{})
+    for key in list(training):
+        if key.startswith("validation_context") or key=="max_context_points":
+            training.pop(key)
+    evaluation=config.setdefault("evaluation",{})
+    for key in list(evaluation):
+        if key.startswith("finetune"):
+            evaluation.pop(key)
+    return config
+
+
+def configuration(path,mode=None,*,for_training=False,data_dir=None,representation=None,prediction_only=False):
     """Select the same prepared directory for training and evaluation."""
     config=load_config(path)
+    if prediction_only:
+        config=prediction_config(config)
     for key,value in (("data_dir",data_dir),("representation",representation)):
         if value is not None:
             config.setdefault("data",{})[key]=value
@@ -42,10 +62,11 @@ def configuration(path,mode=None,*,for_training=False,data_dir=None,representati
     minimum=config["data"].get("min_task_size",1)
     if isinstance(minimum,bool) or not isinstance(minimum,int) or minimum<1:
         raise ValueError("data.min_task_size must be a positive integer")
-    if config.get("model",{}).get("yield_head")=="mlp":
+    if not prediction_only and config.get("model",{}).get("yield_head")=="mlp":
         config.setdefault("evaluation",{}).setdefault("finetune_prior_strength",0.0)
         config["evaluation"].setdefault("finetune_objective","trajectory")
-    config.setdefault("evaluation",{}).update(finetune_options(config.get("evaluation",{})))
+    if not prediction_only:
+        config.setdefault("evaluation",{}).update(finetune_options(config.get("evaluation",{})))
     if mode is not None:
         config["diffusion"]["mode"]=mode
     if config["data"]["processor"] == "uspto_yield" and config["diffusion"]["mode"] != "yield":
@@ -122,8 +143,8 @@ def build_model(config,data):
         feature_metadata=data.feature_metadata,preprocessing=preprocessing(data))
 
 
-def load_run(config_path,checkpoint=None,device="cpu"):
-    config=configuration(config_path)
+def load_run(config_path,checkpoint=None,device="cpu",*,prediction_only=False):
+    config=configuration(config_path,prediction_only=True) if prediction_only else configuration(config_path)
     precision=config.get("evaluation",{}).get("matmul_precision")
     if precision is not None:
         if precision not in {"highest","high","medium"}:
@@ -577,85 +598,74 @@ def evaluate(model, tasks, config, *, split="test", num_samples=None, sampling_s
     return result
 
 
-def run_yield_prediction(args, *, finetune):
-    """Share sampling and provenance while keeping the two task reports distinct."""
-    from src.metrics.reporting import (
-        make_general_yield_plots, make_finetune_yield_plots, write_yield_tables,
-    )
-    from src.util.utils import seed_everything, save_json
+def evaluate_yields(model,tasks,config,*,split="test"):
+    """Predict every row and combine repeat samples before dataset-wide scoring."""
+    settings=config["evaluation"]
+    repeats=int(settings.get("repeats",1))
+    num_samples=int(settings.get("num_samples",32))
+    sampling_steps=int(settings.get("sampling_steps",20))
+    batch=int(settings.get("sample_batch_size",8))
+    interval=float(settings.get("interval_level",.95))
+    floor=float(settings.get("variance_floor",1e-4))
+    if min(repeats,num_samples,batch)<1:raise ValueError("Repeat/sample counts must be positive")
+    if not 0<interval<1 or floor<=0:raise ValueError("Invalid interval/variance settings")
+    predictions=[]
+    alpha=(1-interval)/2
+    for original in tasks:
+        task=move_task_to_device(original,model.device)
+        n=len(task["y"])
+        if not n:raise ValueError(f"Task {task['task_id']} has no target experiments")
+        device=task["y"].device
+        devices=[device.index if device.index is not None else torch.cuda.current_device()] if device.type=="cuda" else []
+        row_ids=task["row_id"].cpu().tolist()
+        truth=task["y"][:,0].detach().cpu().numpy()
+        points={int(row_id):{"condition":task["condition_labels"][index],
+                "truth":float(truth[index]),"samples":[]} for index,row_id in enumerate(row_ids)}
+        for repeat in range(repeats):
+            runseed=stable_seed(int(config["seed"])+10000,task["task_id"],repeat)
+            targets=torch.tensor(np.random.default_rng(runseed).permutation(n),device=device,dtype=torch.long)
+            with torch.no_grad(),torch.random.fork_rng(devices=devices):
+                torch.random.default_generator.manual_seed(runseed+1)
+                for gpu in devices:torch.cuda.default_generators[gpu].manual_seed(runseed+1)
+                samples=model.predict_yield(task,targets,num_samples,sampling_steps=sampling_steps,
+                    eta=0,sample_batch_size=batch).float().cpu().numpy().astype(np.float64)
+            if not np.isfinite(samples).all():raise FloatingPointError("Nonfinite predictions")
+            for column,index in enumerate(targets.tolist()):
+                points[int(row_ids[index])]["samples"].append(samples[:,column])
+        for row_id,point in sorted(points.items()):
+            samples=np.concatenate(point["samples"])
+            lower,upper=np.quantile(samples,[alpha,1-alpha])
+            predictions.append({"row_id":row_id,"condition":point["condition"],"true_yield":point["truth"],
+                "n_repeats":len(point["samples"]),"prediction_mean":float(samples.mean()),
+                "prediction_std":float(samples.std()),"lower":float(lower),"upper":float(upper),
+                "sample_boundary_fraction":float(((samples==0)|(samples==1)).mean())})
+    if not predictions:raise ValueError(f"No {split} tasks")
+    return pd.DataFrame(predictions)
 
-    task_name = "finetune_yield_prediction" if finetune else "general_yield_prediction"
-    config = configuration(args.config)
-    if finetune:
-        kind, levels = configured_context(config)
-        kind = getattr(args,"context_type",None) or kind
-        supplied = getattr(args,"context_num",None)
-        levels = context_levels(kind,levels if supplied is None else supplied,positive=True)
-    else:
-        kind, levels = "count", [0]
-    torch.set_num_threads(4)
-    device = "cpu" if args.cpu or not torch.cuda.is_available() else "cuda"
-    config, data, model = load_run(args.config, args.checkpoint, device)
-    for key in ("repeats", "num_samples", "sampling_steps", "finetune_steps", "finetune_lr",
-                "finetune_prior_strength", "finetune_objective"):
-        value = getattr(args, key, None)
-        if value is not None:
-            config["evaluation"][key] = value
-    settings = config["evaluation"]
-    settings["finetune"] = finetune
-    adaptation = finetune_options(settings, model=model)
-    checkpoint = Path(args.checkpoint or settings["checkpoint"]).expanduser().resolve()
-    # Record provenance before sampling; the path may be removed or replaced
-    # while the already-loaded model is producing predictions.
-    checkpoint_digest = hashlib.sha256()
+
+def prediction_metadata(config,data,model,args,task_name,checkpoint):
+    """Record common model, sampling and prepared-split provenance."""
+    settings=config["evaluation"]
+    checkpoint_digest=hashlib.sha256()
     with checkpoint.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        for chunk in iter(lambda:handle.read(1024*1024),b""):
             checkpoint_digest.update(chunk)
-    print(f"Task={task_name}; checkpoint={checkpoint.resolve()}; device={device}", flush=True)
-    print(f"context_type={kind}; context_num={levels}; repeats={settings.get('repeats', 1)}; finetune={finetune}", flush=True)
-    seed_everything(int(config["seed"]))
-    predictions, by_task, _, contexts = evaluate(
-        model, data.tasks[args.split], config, split=args.split,
-        context_num=levels, context_type=kind, return_details=True,
-    )
-    default_output = Path(config["paths"]["output_dir"])
-    default_output = default_output / task_name / args.split
-    output = local_path(args.output_dir or default_output)
-    output.mkdir(parents=True, exist_ok=True)
-    summary = write_yield_tables(predictions, by_task, contexts, output, finetune=finetune,
-                                 variance_floor=float(settings.get("variance_floor", 1e-4)))
-    split_info = data.summary()
-    metadata = {
-        "task": task_name, "mode": model.mode, "split": args.split,
-        "checkpoint": str(checkpoint.resolve()),
-        "checkpoint_sha256": checkpoint_digest.hexdigest(),
-        "config": config, "context_type": kind, "context_num": levels,
-        "repeats": int(settings.get("repeats", 1)), "num_samples": int(settings.get("num_samples", 32)),
-        "sampling_steps": int(settings.get("sampling_steps", 20)), "eta": 0,
-        "sample_batch_size": int(settings.get("sample_batch_size", 8)),
-        "context_seed": int(config["seed"]) + 10000,
-        "matmul_precision": torch.get_float32_matmul_precision(), "yield_units": "fraction",
-        "interval_level": float(settings.get("interval_level", .95)),
-        "variance_floor": float(settings.get("variance_floor", 1e-4)),
-        "prediction_type": model.diffusion.prediction_type, "context_adaptation": adaptation,
-        "aggregation": "Pool predictive samples from available repeats per task/context/row_id before scoring.",
-        "uncertainty_aggregation": "Empirical mixture of predictive samples, including between-Context variation.",
-        "summary_aggregation": "All evaluated rows pooled per fine-tune sample level after repeat pooling." if finetune else "All evaluated rows.",
-        "fixed_targets": "Across fine-tune sample levels within each repeat; may differ across repeats." if finetune else "All evaluated rows in every repeat.",
-        "context_unit": "Experiments per reaction task",
-        "data_split": {key: split_info[key] for key in (
-            "validation_source", "validation_sampling_unit", "train_validation_overlap_rows",
-            "train_test_overlap_rows", "validation_test_overlap_rows",
-        )},
+    split_info=data.summary()
+    return {
+        "task":task_name,"mode":model.mode,"split":args.split,"checkpoint":str(checkpoint),
+        "checkpoint_sha256":checkpoint_digest.hexdigest(),"config":config,
+        "repeats":int(settings.get("repeats",1)),"num_samples":int(settings.get("num_samples",32)),
+        "sampling_steps":int(settings.get("sampling_steps",20)),"eta":0,
+        "sample_batch_size":int(settings.get("sample_batch_size",8)),
+        "sampling_seed":int(config["seed"])+10000,
+        "matmul_precision":torch.get_float32_matmul_precision(),"yield_units":"fraction",
+        "interval_level":float(settings.get("interval_level",.95)),
+        "variance_floor":float(settings.get("variance_floor",1e-4)),
+        "prediction_type":model.diffusion.prediction_type,
+        "data_split":{key:split_info[key] for key in (
+            "validation_source","validation_sampling_unit","train_validation_overlap_rows",
+            "train_test_overlap_rows","validation_test_overlap_rows")},
     }
-    save_json(metadata, output / "evaluation_metadata.json")
-    if finetune:
-        make_finetune_yield_plots(predictions, by_task, output)
-    else:
-        make_general_yield_plots(predictions, summary, output)
-    print(summary.to_string(index=False), flush=True)
-    print(f"Saved {task_name} results to {output}", flush=True)
-    return output
 
 
 def validation(model,tasks,config,on_task=None):

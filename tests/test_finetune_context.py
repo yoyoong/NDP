@@ -79,6 +79,48 @@ class FinetuneContextTests(unittest.TestCase):
         self.assertEqual(configured_context(normalized,validation=True),("percentages",[5.,10.]))
         self.assertNotIn("validation_context_percentages",normalized["training"])
 
+    def test_omitted_context_settings_disable_context_for_ood_training(self):
+        raw={"seed":7,"data":{"dataset":"buchwald_hartwig_neves","split_method":"ood",
+             "ood_type":"reactants","ood_tag":"fixture","ood_values":{"test":["Brc1ccccc1"]}}}
+        normalized=resolve_dataset_config(raw)
+        self.assertFalse(normalized["data"]["use_context"])
+        self.assertEqual(normalized["data"]["min_context"],0)
+        self.assertEqual(normalized["data"]["context_num"],[0])
+        self.assertEqual(normalized["training"]["validation_context_num"],[0])
+        self.assertEqual(configured_context(resolve_dataset_config(normalized)),("percentages",[0.]))
+        self.assertEqual(normalized["data"]["task_batch_size"],1)
+        raw["training"]={"task_batch_size":3}
+        self.assertEqual(resolve_dataset_config(raw)["data"]["task_batch_size"],3)
+        raw["data"]["task_batch_size"]=2
+        self.assertEqual(resolve_dataset_config(raw)["data"]["task_batch_size"],2)
+        c=model_config()
+        c["data"],c["training"]=normalized["data"],normalized["training"]
+        c["data"]["categorical_conditions"]=["base"]
+        data=SimpleNamespace(vocab_sizes={"base":2},continuous_dim=0,feature_dim=4,feature_metadata=None,
+            vocabs={"base":{"a":0,"b":1}},continuous_stats={},continuous_columns=[],tasks={"train":[task()]})
+        model=build_model(c,data)
+        self.assertEqual(model.context_num,[0])
+        self.assertEqual(model.validation_context_num,[0])
+        with patch.object(model,"loss_for_indices",return_value={"loss":torch.tensor(0.)}) as loss:
+            model.training_task_loss(data.tasks["train"][0])
+        self.assertEqual(len(loss.call_args.args[1]),0)
+        self.assertEqual(set(loss.call_args.args[2].tolist()),set(range(10)))
+
+    def test_explicit_context_settings_keep_legacy_ood_opt_in(self):
+        base={"data":{"dataset":"buchwald_hartwig_neves","split_method":"ood",
+              "ood_type":"reactants","ood_tag":"fixture","ood_values":{"test":["Brc1ccccc1"]}}}
+        for settings,expected in [({"context_type":"count","context_num":[1,3]},("count",[1,3])),
+                                  ({"context_percentages":[0,25]},("percentages",[0.,25.])),
+                                  ({"context_ratios":[0,.25]},("percentages",[0.,25.])),
+                                  ({"use_context":True},("percentages",[0.,5.,10.,20.]))]:
+            with self.subTest(settings=settings):
+                raw=deepcopy(base)
+                raw["data"].update(settings)
+                normalized=resolve_dataset_config(raw)
+                self.assertTrue(normalized["data"]["use_context"])
+                self.assertEqual(configured_context(normalized),expected)
+                self.assertEqual(configured_context(normalized,validation=True),expected)
+
     def test_build_model_wires_count_episodes_and_keeps_pretraining_control(self):
         c=model_config()
         data=SimpleNamespace(vocab_sizes={"base":2},continuous_dim=0,feature_dim=4,feature_metadata=None,
@@ -116,6 +158,27 @@ class FinetuneContextTests(unittest.TestCase):
         for name,value in model.state_dict().items():
             torch.testing.assert_close(value,weights[name],rtol=0,atol=0)
         torch.testing.assert_close(torch.get_rng_state(),rng,rtol=0,atol=0)
+        self.assertFalse(model.training)
+        self.assertTrue(all(p.grad is None for p in model.parameters()))
+
+    def test_plain_prediction_matches_sampling_and_never_uses_adaptation_or_target_yields(self):
+        model=make_model()
+        original=task()
+        targets=torch.arange(10)
+        weights={name:value.clone() for name,value in model.state_dict().items()}
+        torch.manual_seed(2026)
+        expected=model.sample_task(original,torch.empty(0,dtype=torch.long),targets,
+                                   num_samples=3,sampling_steps=2,sample_batch_size=2)
+        model.hparams["evaluation_cfg"].update(finetune=True,finetune_steps=-1,finetune_lr="invalid")
+        changed={**original,"y":1-original["y"]}
+        with patch.object(model,"context",side_effect=AssertionError("Context encoded")), patch(
+            "src.models.model.finetune_options",side_effect=AssertionError("adaptation settings parsed")
+        ), patch("src.models.model.adapt_yield_head",side_effect=AssertionError("head adapted")):
+            torch.manual_seed(2026)
+            actual=model.predict_yield(changed,targets,num_samples=3,sampling_steps=2,sample_batch_size=2)
+        torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+        for name,value in model.state_dict().items():
+            torch.testing.assert_close(value,weights[name],rtol=0,atol=0)
         self.assertFalse(model.training)
         self.assertTrue(all(p.grad is None for p in model.parameters()))
 

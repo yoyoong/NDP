@@ -154,38 +154,37 @@ def aggregate_task_predictions(task, rows, interval_level, variance_floor):
     return predictions, summary
 
 
-def write_yield_tables(predictions, by_task, contexts, output, *, finetune, variance_floor=1e-4):
-    """Score all evaluated rows together, separately for each Context level.
+def write_general_yield_tables(predictions,output,*,variance_floor=1e-4):
+    """Write one row per experiment and a single pooled dataset score."""
+    output=Path(output)
+    output.mkdir(parents=True,exist_ok=True)
+    predictions.to_csv(output/"predictions.csv",index=False)
+    scores=regression_metrics_from_summary(predictions.true_yield,predictions.prediction_mean,
+        predictions.prediction_std,predictions.lower,predictions.upper,variance_floor)
+    summary=pd.DataFrame([{"target_points":len(predictions),**scores}])
+    summary.to_csv(output/"metrics.csv",index=False)
+    return summary
 
-    Repeats have already been pooled per experimental row. Task scores remain
-    available in metrics_by_task.csv and do not enter the dataset-wide scores.
-    """
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    predictions = predictions.drop(columns=["predicted_yield", "std", "context_percentage"], errors="ignore")
-    if finetune:
-        predictions.to_csv(output / "predictions.csv", index=False)
-        contexts.drop(columns=["context_percentage"],errors="ignore").to_csv(output / "contexts.csv", index=False)
-        by_task.drop(columns=["context_percentage"],errors="ignore").to_csv(output / "metrics_by_task.csv", index=False)
-        rows = []
-        for (kind, level), group in predictions.groupby(["context_type","context_num"], sort=True):
-            scores = regression_metrics_from_summary(
-                group.true_yield, group.prediction_mean, group.prediction_std,
-                group.lower, group.upper, variance_floor,
-            )
-            rows.append({"context_type":kind,"context_num":level,"n_tasks":group.task_id.nunique(),
-                         "target_points": len(group),
-                         **{name: scores[name] for name in METRICS}})
-        summary = pd.DataFrame(rows)
-        summary.to_csv(output / "metrics_summary.csv", index=False)
-    else:
-        predictions = predictions.drop(columns=["task_id", "task_label", "context_percentage",
-            "context_type", "context_num", "actual_context_percentage", "context_size", "finetune_applied"], errors="ignore")
-        predictions.to_csv(output / "predictions.csv", index=False)
-        scores = regression_metrics_from_summary(predictions.true_yield, predictions.prediction_mean,
-            predictions.prediction_std, predictions.lower, predictions.upper, variance_floor)
-        summary = pd.DataFrame([{"target_points": len(predictions), **scores}])
-        summary.to_csv(output / "metrics.csv", index=False)
+
+def write_finetune_yield_tables(predictions,by_task,contexts,output,*,variance_floor=1e-4):
+    """Pool held-out predictions separately for each fine-tune sample level."""
+    output=Path(output)
+    output.mkdir(parents=True,exist_ok=True)
+    predictions=predictions.drop(columns=["predicted_yield","std","context_percentage"],errors="ignore")
+    predictions.to_csv(output / "predictions.csv", index=False)
+    contexts.drop(columns=["context_percentage"],errors="ignore").to_csv(output / "contexts.csv", index=False)
+    by_task.drop(columns=["context_percentage"],errors="ignore").to_csv(output / "metrics_by_task.csv", index=False)
+    rows = []
+    for (kind, level), group in predictions.groupby(["context_type","context_num"], sort=True):
+        scores = regression_metrics_from_summary(
+            group.true_yield, group.prediction_mean, group.prediction_std,
+            group.lower, group.upper, variance_floor,
+        )
+        rows.append({"context_type":kind,"context_num":level,"n_tasks":group.task_id.nunique(),
+                     "target_points": len(group),
+                     **{name: scores[name] for name in METRICS}})
+    summary = pd.DataFrame(rows)
+    summary.to_csv(output / "metrics_summary.csv", index=False)
     return summary
 
 

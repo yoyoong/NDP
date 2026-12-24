@@ -205,6 +205,8 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
 
     Explicit YAML values are retained as overrides, except that random splits
     always disable context and fine-tuning in training, validation and evaluation.
+    Omitted Context settings select ordinary prediction; explicit Context
+    settings retain the historical OOD opt-in behavior.
     """
     from src.data.splits import select_data_directory
     resolved = resolve_feature_config(select_data_directory(config))
@@ -258,9 +260,12 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     if split_method == "random":
         data["use_context"] = False
     else:
-        data.setdefault("use_context", True)
+        data.setdefault("use_context", any(key in data for key in (
+            "context_type", "context_num", "context_percentages", "context_ratios")))
     if not data["use_context"]:
         data["min_context"] = 0
+        if not any(key in data for key in ("context_num", "context_percentages", "context_ratios")):
+            data["context_num"] = [0]
     data.setdefault("processor", spec["processor"])
     if "yield_column" in spec:
         data.setdefault("yield_column", spec["yield_column"])
@@ -286,6 +291,7 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     _, validation_values = configured_context(resolved, validation=True)
     data.update(context_type=kind, context_num=values)
     training = resolved.setdefault("training", {})
+    data.setdefault("task_batch_size", training.get("task_batch_size", 1))
     training["validation_context_num"] = validation_values
     for key in ("context_percentages", "context_ratios"):
         data.pop(key, None)

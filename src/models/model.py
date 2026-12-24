@@ -259,9 +259,25 @@ class NeuralDiffusionProcess(nn.Module):
                                     objective=options["finetune_objective"],sampling_steps=sampling_steps)
             return adapted.sample_task(task,context_indices,target_indices,num_samples,sampling_steps,
                 eta,sample_batch_size)
+        return self._sample_yield_targets(task,target_indices,num_samples,sampling_steps,eta,
+            sample_batch_size,memory=self.context(task,context_indices))
+
+    @torch.no_grad()
+    def predict_yield(self,task,target_indices,num_samples,sampling_steps=None,
+                      eta=0.0,sample_batch_size=None):
+        """Predict target yields from known reaction inputs using fixed weights."""
+        if num_samples<1 or (sample_batch_size is not None and sample_batch_size<1):
+            raise ValueError("Sample counts must be positive")
+        if (target_indices.ndim!=1 or target_indices.dtype not in {torch.int32,torch.int64} or
+            (target_indices<0).any() or (target_indices>=len(task["continuous"])).any() or
+            not len(target_indices)):
+            raise ValueError("Targets must be nonempty 1D integer indices within task bounds")
+        return self._sample_yield_targets(task,target_indices,num_samples,sampling_steps,eta,sample_batch_size)
+
+    def _sample_yield_targets(self,task,target_indices,num_samples,sampling_steps,eta,sample_batch_size,
+                             *,memory=None):
         core,values,cats=self.task_values(task,target_indices,include_y=False)
         nm,cm=self.masks(values,"forward")
-        ctx=self.context(task,context_indices)
         chunks=[]
         sample_batch_size=sample_batch_size or num_samples
         query_batch=int(self.hparams["evaluation_cfg"].get("query_batch_size",128))
@@ -272,7 +288,7 @@ class NeuralDiffusionProcess(nn.Module):
                 draws.append(self.sample(core[:,start:stop],num_samples=min(sample_batch_size,num_samples-s),
                     known_numeric=values[:,start:stop],numeric_mask=nm[:,start:stop],
                     known_categorical={n:v[:,start:stop] for n,v in cats.items()},categorical_mask=cm[:,start:stop],
-                    context=ctx,sampling_steps=sampling_steps,eta=eta)["y"])
+                    context=memory,sampling_steps=sampling_steps,eta=eta)["y"])
             chunks.append(torch.cat(draws,0))
         if not chunks:
             raise ValueError("Targets must be nonempty")

@@ -16,3 +16,4 @@ python train.py --config configs/yield_predict_finetune.yaml --gpu 3
 
 # 评估
 python -m src.scripts.run_yield_prediction --ratios 70:30 50:50 30:70 20:80 10:90 5:95 --representation drfp --gpu 4
+python -m src.scripts.run_yield_prediction --splits all --representation drfp --gpu 3

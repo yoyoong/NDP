@@ -22,7 +22,7 @@ from src.metrics.regression import point_regression_metrics, regression_metrics,
 from src.metrics.reporting import METRICS
 from src.reaction_condition_recommendation import REPORT_TABLES, Settings, refresh_reports, write_reports
 from src.util.artifacts import ROOT
-from src.workflow import evaluate, validation
+from src.workflow import evaluate, evaluate_yields, prediction_config, validation
 
 
 class RecordedPredictor:
@@ -37,6 +37,12 @@ class RecordedPredictor:
 
     def __init__(self):
         self.calls = []
+
+    def predict_yield(self, task, targets, num_samples, **options):
+        predictions = (task["rxnfp"][targets, 0] + torch.randn(num_samples, len(targets)) * .04).clamp(0, 1)
+        self.calls.append({"task_id": task["task_id"], "context": torch.empty(0, dtype=torch.long),
+                           "targets": targets.clone(), "samples": predictions.numpy(), "options": options})
+        return predictions
 
     def sample_task(self, task, context, targets, num_samples, **options):
         predictions = (task["rxnfp"][targets, 0] + torch.randn(num_samples, len(targets)) * .04).clamp(0, 1)
@@ -108,14 +114,15 @@ class YieldPredictionTaskTests(unittest.TestCase):
         repeat_r2 = []
         for call in self.model.calls:
             self.assertEqual(len(call["context"]), 0)
-            self.assertFalse(call["options"]["finetune"])
+            self.assertNotIn("finetune", call["options"])
             self.assertEqual(set(call["targets"].tolist()), set(range(8)))
             repeat_r2.append(regression_metrics(self.tasks[0]["y"][call["targets"], 0].numpy(),
                                                 call["samples"], .95, 1e-4)["r2"])
         self.assertNotAlmostEqual(metrics.r2, np.mean(repeat_r2), places=8)
         metadata = json.loads((output / "evaluation_metadata.json").read_text())
         self.assertEqual(metadata["task"], "general_yield_prediction")
-        self.assertEqual(metadata["context_num"], [0])
+        self.assertTrue({"context_num", "context_type", "context_seed", "context_adaptation"}.isdisjoint(metadata))
+        self.assertTrue(all(not key.startswith("finetune") for key in metadata["config"]["evaluation"]))
         self.assertNotIn("resolved_config", metadata)
 
     def test_finetune_preserves_task_results_and_pools_all_rows_by_context_level(self):
@@ -267,7 +274,37 @@ class YieldPredictionTaskTests(unittest.TestCase):
         self.assertFalse((output/"metrics_by_task.csv").exists())
         self.assertEqual(len(list(output.glob("*.png"))),1)
         self.assertAlmostEqual(metrics.r2,point_regression_metrics(predictions.true_yield,predictions.prediction_mean)["r2"])
-        self.assertTrue(all(len(c["context"])==0 and not c["options"]["finetune"] for c in self.model.calls))
+        self.assertTrue(all(len(c["context"])==0 and "finetune" not in c["options"] for c in self.model.calls))
+
+    def test_general_bypasses_context_evaluation_and_invalid_adaptation_settings(self):
+        self.config["data"].update(use_context=True,context_type="invalid",context_num=[-1])
+        self.config["evaluation"].update(finetune=True,finetune_steps=-1,finetune_lr="invalid",
+                                         finetune_objective="invalid")
+        with patch.object(self.model,"sample_task",side_effect=AssertionError("adaptation API called")), patch(
+            "src.workflow.evaluate_task",side_effect=AssertionError("Context evaluator called")
+        ), patch("src.workflow.finetune_options",side_effect=AssertionError("adaptation settings parsed")):
+            output=self.run_task(general_main)
+        metadata=json.loads((output/"evaluation_metadata.json").read_text())
+        self.assertEqual(len(pd.read_csv(output/"predictions.csv")),8)
+        self.assertFalse(any(key.startswith("context_") for key in metadata["config"]["data"]))
+        self.assertNotIn("use_context",metadata["config"]["data"])
+
+    def test_general_samples_match_legacy_zero_context_evaluation(self):
+        self.config["evaluation"]["finetune"]=False
+        self.tasks.append(task("reaction-b",12,start=100,offset=.15))
+        self.tasks.append(task("singleton",1,start=300))
+        old,_=evaluate(self.model,self.tasks,self.config,context_type="count",context_num=[0])
+        current=evaluate_yields(self.model,self.tasks,self.config)
+        pd.testing.assert_frame_equal(current,old[list(current.columns)])
+
+    def test_prediction_config_removes_only_supervision_settings_without_mutating_input(self):
+        self.config["training"]={"lr":1e-4,"validation_context_num":[3],"max_context_points":64}
+        clean=prediction_config(self.config)
+        self.assertEqual(clean["training"],{"lr":1e-4})
+        self.assertTrue(self.config["evaluation"]["finetune"])
+        self.assertIn("context_num",self.config["data"])
+        self.assertEqual(clean["seed"],self.config["seed"])
+        self.assertNotIn("finetune",clean["evaluation"])
 
     def test_finetune_rejects_zero_before_loading_checkpoint(self):
         with patch("src.workflow.configuration",return_value=self.config),patch("src.workflow.load_run") as load:
