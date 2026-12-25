@@ -99,6 +99,35 @@ class PrepareDataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "min_task_size=4"):
             prepare(resolve_dataset_config(config))
 
+    def test_role_transfer_uses_training_projection_and_manifest_order(self):
+        from src.workflow import build_model, evaluate_yields, load_run
+        from src.data.splits import split_identity
+
+        self.config["data"].update(dataset="buchwald_hartwig_neves", split_method="ood",
+                                   ood_type="reactants", ood_values={"test": ["Brc1ccccc1"]})
+        summaries, _ = self.prepare_sources()
+        cfg = load_config(PROJECT_DIR / "configs/yield_predict_ood.yaml")
+        cfg["data"]["data_dir"] = summaries[0]["data_dir"]
+        cfg["evaluation"].update(num_samples=2, sampling_steps=2)
+        cfg["training"].update(steps=2, batch_size=4)
+        cfg["evaluation"]["checkpoint"] = str(self.root / "role.ckpt")
+        path = self.root / "role.yaml"
+        save_config(cfg, path)
+        cfg = configuration(path, for_training=True)
+        data = prepare(cfg)
+        self.assertEqual(len(data.tasks["train"]), 1)
+        self.assertFalse(data.tasks["val"])
+        self.assertEqual(data.summary()["validation_test_overlap_rows"], 0)
+        self.assertEqual(data.tasks["test"][0]["row_id"].tolist(), data.split_assignment.row_indices["test"])
+        self.assertNotIn("profile", data.tasks["train"][0])
+        model = build_model(cfg, data).fit_yield_steps(data.tasks["train"][0])
+        model.save_checkpoint(cfg["evaluation"]["checkpoint"], split_identity=split_identity(cfg))
+        with patch("src.models.role_transfer.fit_profiles", side_effect=AssertionError("refitting")):
+            config, loaded_data, loaded = load_run(path, prediction_only=True)
+        actual = evaluate_yields(loaded, loaded_data.tasks["test"], config)
+        expected = evaluate_yields(model, data.tasks["test"], cfg)
+        self.assertTrue(actual.equals(expected))
+
     def test_directory_restores_schema_and_rejects_feature_subdirectory(self):
         self.config["data"].update(dataset="buchwald_hartwig_neves", random_split_num=1)
         summaries, _ = self.prepare_sources()

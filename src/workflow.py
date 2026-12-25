@@ -72,7 +72,16 @@ def configuration(path,mode=None,*,for_training=False,data_dir=None,representati
     if config["data"]["processor"] == "uspto_yield" and config["diffusion"]["mode"] != "yield":
         raise ValueError("USPTO grams/subgrams supports diffusion.mode=yield: the source tables "
                          "do not separately annotate condition fields for joint generation")
-    if for_training:
+    if config["data"].get("representation") == "role_transfer":
+        if config["diffusion"]["mode"] != "yield" or config["data"]["use_context"] or minimum != 1:
+            raise ValueError("role_transfer requires yield mode, all rows and no context")
+        if for_training and "selection" not in config and "max_profile_weight" not in config["model"]:
+            raise ValueError("Use the fixed OOD parameters or a training-only selection grid")
+        for key in ("steps", "batch_size"):
+            value = config["training"].get(key)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"training.{key} must be a positive integer")
+    elif for_training:
         training=config["training"]
         alias=training.pop("validate_every_n_epochs",None)
         if alias is not None:
@@ -133,6 +142,8 @@ def preprocessing(data):
 
 
 def build_model(config,data):
+    if config["data"].get("representation") == "role_transfer":
+        return NeuralDiffusionProcess.from_yield_task(data.tasks["train"][0], config, data.profiles)
     kind, levels = configured_context(config)
     if not config["data"].get("use_context", True) or config["data"]["split_method"] == "random":
         levels = [0]
@@ -155,6 +166,13 @@ def load_run(config_path,checkpoint=None,device="cpu",*,prediction_only=False):
     from src.data.splits import split_identity
     checkpoint_data=torch.load(checkpoint,map_location="cpu",weights_only=False)
     saved_identity=checkpoint_data.get("split_identity")
+    if "fold" in checkpoint_data:
+        from src.data.splits import read_split_manifest
+        fold = checkpoint_data["fold"]
+        rows = read_split_manifest(config["data"]["data_dir"])["row_indices"]
+        if (fold["split"] != config["data"]["split_id"] or fold["train_ids"] != rows["train"]
+                or fold["test_ids"] != rows["test"]):
+            raise ValueError("Reproduction fold does not match the selected prepared split")
     saved_config=checkpoint_data.get("config")
     if saved_identity is None and isinstance(saved_config,dict):
         saved_config=deepcopy(saved_config)
@@ -168,7 +186,12 @@ def load_run(config_path,checkpoint=None,device="cpu",*,prediction_only=False):
                          "select its corresponding checkpoint and saved config")
     if config["diffusion"]["mode"]!=model.mode:
         raise ValueError("Checkpoint diffusion mode differs from config")
+    use_profiles = config["data"].get("representation") == "role_transfer"
+    if use_profiles != ("encoder" in (model.preprocessing or {})):
+        raise ValueError("Checkpoint and config disagree on role transfer")
     data=prepare(config,model.preprocessing)
+    if use_profiles:
+        return config, data, model
     if model.hparams["feature_metadata"]!=data.feature_metadata:
         raise ValueError("Checkpoint feature signature differs; use the run's saved config")
     if data.vocab_sizes!=model.vocab_sizes or list(config["data"]["categorical_conditions"])!=model.names:
@@ -622,13 +645,19 @@ def evaluate_yields(model,tasks,config,*,split="test"):
         points={int(row_id):{"condition":task["condition_labels"][index],
                 "truth":float(truth[index]),"samples":[]} for index,row_id in enumerate(row_ids)}
         for repeat in range(repeats):
-            runseed=stable_seed(int(config["seed"])+10000,task["task_id"],repeat)
-            targets=torch.tensor(np.random.default_rng(runseed).permutation(n),device=device,dtype=torch.long)
+            if "profile_weight" in task:
+                # Match the fixed row order and sampling seed used for role transfer.
+                sampling_seed = int(config["seed"]) + repeat
+                targets = torch.arange(n, device=device)
+            else:
+                runseed=stable_seed(int(config["seed"])+10000,task["task_id"],repeat)
+                sampling_seed = runseed + 1
+                targets=torch.tensor(np.random.default_rng(runseed).permutation(n),device=device,dtype=torch.long)
             with torch.no_grad(),torch.random.fork_rng(devices=devices):
-                torch.random.default_generator.manual_seed(runseed+1)
-                for gpu in devices:torch.cuda.default_generators[gpu].manual_seed(runseed+1)
+                torch.random.default_generator.manual_seed(sampling_seed)
+                for gpu in devices:torch.cuda.default_generators[gpu].manual_seed(sampling_seed)
                 samples=model.predict_yield(task,targets,num_samples,sampling_steps=sampling_steps,
-                    eta=0,sample_batch_size=batch).float().cpu().numpy().astype(np.float64)
+                    eta=0,sample_batch_size=batch).double().cpu().numpy()
             if not np.isfinite(samples).all():raise FloatingPointError("Nonfinite predictions")
             for column,index in enumerate(targets.tolist()):
                 points[int(row_ids[index])]["samples"].append(samples[:,column])
@@ -657,7 +686,7 @@ def prediction_metadata(config,data,model,args,task_name,checkpoint):
         "repeats":int(settings.get("repeats",1)),"num_samples":int(settings.get("num_samples",32)),
         "sampling_steps":int(settings.get("sampling_steps",20)),"eta":0,
         "sample_batch_size":int(settings.get("sample_batch_size",8)),
-        "sampling_seed":int(config["seed"])+10000,
+        "sampling_seed":int(config["seed"]) + (0 if hasattr(data, "profiles") else 10000),
         "matmul_precision":torch.get_float32_matmul_precision(),"yield_units":"fraction",
         "interval_level":float(settings.get("interval_level",.95)),
         "variance_floor":float(settings.get("variance_floor",1e-4)),

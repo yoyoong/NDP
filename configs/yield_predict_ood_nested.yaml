@@ -1,0 +1,40 @@
+# 对每个 OOD 划分从头拟合。角色从 split.json 的 ood_type 读取。
+seed: 2026
+experiment_name: role_nested
+data:
+  data_dir: data/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_I
+  representation: role_transfer
+model:
+  yield_head: mlp
+  hidden_dim: 96
+  layers: 2
+  auxiliary_context: false
+  target_attention: false
+  atom_hidden_dim: 32  # 每个原子邻域的可学习表示维度
+  encoder: hybrid  # 没有足够分子做内部验证时的固定设置
+  ridge: 1.0
+  profile_weight: 0.5
+selection:
+  folds: 3  # 外层训练集内部按分子身份划分
+  encoders: [morgan, graph, hybrid]
+  ridge: [0.03, 0.3, 3.0]
+  profile_weight: [0.0, 0.25, 0.5, 0.75]
+diffusion:
+  mode: yield
+  steps: 200
+  schedule: linear
+  prediction_type: v
+  beta_start: 0.1
+  beta_end: 0.5
+training:
+  lr: 0.002
+  min_lr: 0.0001
+  weight_decay: 0.001
+  steps: 1000  # 固定更新次数，不按测试集选权重
+  batch_size: 256
+  cpu_threads: 1
+evaluation:
+  num_samples: 32
+  sampling_steps: 5
+  query_batch_size: 256
+  sample_batch_size: 8

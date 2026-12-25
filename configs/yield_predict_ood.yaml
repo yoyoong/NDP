@@ -1,0 +1,33 @@
+# 历史经验公式复现。公式及权重在开发时参考过基准结果，独立验证请使用未参与开发的数据。
+seed: 2026
+experiment_name: role_transfer
+data:
+  data_dir: data/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_I
+  representation: role_transfer
+model:
+  yield_head: mlp
+  hidden_dim: 96
+  layers: 2
+  auxiliary_context: false
+  target_attention: false
+  ridge: 0.5  # 局部结构回归的正则化强度
+  max_profile_weight: 0.65  # 历史自适应融合上限，外推越远，回归权重越小
+diffusion:
+  mode: yield
+  steps: 200
+  schedule: linear
+  prediction_type: v
+  beta_start: 0.1
+  beta_end: 0.5
+training:
+  lr: 0.002
+  min_lr: 0.0001
+  weight_decay: 0.001
+  steps: 1000
+  batch_size: 256
+  cpu_threads: 1
+evaluation:
+  num_samples: 32
+  sampling_steps: 5
+  query_batch_size: 256
+  sample_batch_size: 8

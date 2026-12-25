@@ -32,9 +32,9 @@ diffusion:
 training:
   max_epochs: 1000 # 最多训练的轮数。
   check_val_every_n_epoch: 10 # 每隔多少轮验证并选择最佳模型；最后一轮也会验证。
-  patience: 50 # 连续多少次验证未提高 R² 后早停；null 表示关闭早停。
+  patience: 100 # 连续多少次验证未提高 R² 后早停；null 表示关闭早停。
   enable_progress_bar: true # 是否显示训练进度条。
-  lr: 0.0001 # AdamW 学习率。
+  lr: 0.001 # AdamW 学习率。
   weight_decay: 0.0001 # AdamW 权重衰减，抑制参数过大。
   ema_decay: 0.0 # 验证模型的参数滑动平均系数；0 表示直接使用当前权重。
   max_target_points: 128 # 单个训练任务一次最多使用的目标实验数。
@@ -45,9 +45,9 @@ training:
 
 evaluation:
   repeats: 1 # 对同一测试集重复预测的次数；合并预测后计算整体指标。
-  num_samples: 64 # 每次预测为每条实验生成的产率样本数，取均值作为预测值。
+  num_samples: 128 # 每次预测为每条实验生成的产率样本数，取均值作为预测值。
   sample_batch_size: 8 # 每批并行生成的样本数；影响内存占用和随机采样分组。
   query_batch_size: 128 # 预测时每批处理的目标实验数。
-  sampling_steps: 10 # 验证和预测的去噪步数；范围为 2～diffusion.steps。
+  sampling_steps: 20 # 验证和预测的去噪步数；范围为 2～diffusion.steps。
   interval_level: 0.95 # 由产率样本分位数计算的预测区间覆盖水平。
   variance_floor: 0.0001 # 计算 Gaussian NLL 时的方差下限，避免方差过小。

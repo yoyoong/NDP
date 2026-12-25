@@ -32,7 +32,7 @@ from src.util.artifacts import ROOT, local_path
 
 
 METRICS = ("r2", "mae", "rmse")
-REPRESENTATIONS = ("rxnfp", "drfp", "role_aware_morgan")
+REPRESENTATIONS = ("rxnfp", "drfp", "role_aware_morgan", "role_transfer")
 REACTANT_SPLITS = ("Halide_Br", "Halide_Cl", "Halide_I", "Pyridyl", "Nonpyridyl")
 NAMED_SPLITS = (*REACTANT_SPLITS, "Test1", "Test2", "Test3", "Test4",
                 "Plate1", "Plate2", "Plate3", "Plate2_new")
@@ -112,7 +112,10 @@ def named_jobs(names, data_root, dataset, representation, output, start_seed, ru
             raise ValueError(f"Missing preparation metadata: {directory}. {hint}")
         # OOD validation aliases test in memory; it has no separate val files.
         for stage in ("train", "test"):
-            for path in (directory / f"{stage}.csv", directory / representation / f"{stage}.pt"):
+            files = [directory / f"{stage}.csv"]
+            if representation != "role_transfer":
+                files.append(directory / representation / f"{stage}.pt")
+            for path in files:
                 if not path.is_file():
                     raise FileNotFoundError(f"Missing {path}. {hint}")
         for repeat, seed in enumerate(range(start_seed, start_seed + runs), 1):
@@ -149,6 +152,11 @@ def build_plan(args):
     category = "ndp_named_splits" if args.splits else "ndp_random_splits"
     output = local_path(resolve_path(args.output_dir or f"outputs/{category}/{dataset}/{representation}"))
     start_seed = args.start_seed if args.start_seed is not None else int(preparation.get("seed", 42))
+    if representation == "role_transfer":
+        if not args.splits or "steps" not in config["training"] or args.max_epochs is not None:
+            raise ValueError("Use --config configs/yield_predict_ood.yaml --splits ... without --max-epochs")
+        if args.start_seed is None:
+            start_seed = int(config["seed"])
     if start_seed < 0 or start_seed + args.runs > 2**32:
         raise ValueError("Split/training seeds must be in [0, 2**32)")
     if args.splits:

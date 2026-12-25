@@ -44,6 +44,11 @@ def main():
 
 def train_split(c,args):
     from src.data.splits import split_identity
+    role_transfer = c["data"].get("representation") == "role_transfer"
+    if role_transfer and (args.max_epochs is not None or args.resume or args.init_checkpoint):
+        raise ValueError("role_transfer trains from scratch for training.steps, without epoch overrides")
+    if role_transfer and args.fast_dev_run:
+        c["training"]["steps"] = 2
     if args.max_epochs is not None:
         if args.max_epochs<1:raise ValueError("--max-epochs must be positive")
         c["training"]["max_epochs"]=args.max_epochs
@@ -51,13 +56,27 @@ def train_split(c,args):
     if args.fast_dev_run:c.setdefault("logging",{}).setdefault("wandb",{})["enabled"]=False
     c["training"].setdefault("validation_seed",int(c["seed"]))
     seed_everything(int(c["training"].get("seed", c["seed"])))
-    torch.set_float32_matmul_precision("high")
+    torch.set_float32_matmul_precision("highest" if role_transfer else "high")
     torch.set_num_threads(int(c["training"].get("cpu_threads",4)))
     device=torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
     data=prepare(c)
     has_validation=bool(data.tasks["val"])
     paths=run_paths(c,args)
     model=build_model(c,data).to(device)
+    if role_transfer:
+        source = "grouped_inner_cv" if data.selection["scores"] else "fixed_parameters"
+        print(f"{source}: {data.selection['selected']}", flush=True)
+        save_json(data.selection, paths.artifact("selection.json"))
+        model.fit_yield_steps(move_task_to_device(data.tasks["train"][0], device))
+        save_run_config(c, paths, selected=True)
+        model.save_checkpoint(paths.weight("best.ckpt"), step=model.training_cfg["steps"],
+                              config=c, split_identity=split_identity(c), validation_source=source)
+        save_json(data.summary(), paths.artifact("data_summary.json"))
+        print(f"Final role-transfer checkpoint: {paths.weight('best.ckpt')}")
+        print(f"Evaluate: python -m src.general_yield_prediction --config {quote(str(paths.weight('config.yaml')))}")
+        return {"split_id": c["data"]["split_id"], "seed": int(c["seed"]),
+                "data_dir": c["data"]["data_dir"], "config": str(paths.weight("config.yaml")),
+                "checkpoint": str(paths.weight("best.ckpt"))}
     if args.init_checkpoint:
         source=type(model).load_from_checkpoint(args.init_checkpoint)
         for key in ["model_cfg","vocab_sizes","categorical_names","continuous_dim","rxnfp_dim","preprocessing"]:

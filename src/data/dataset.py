@@ -209,7 +209,12 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     settings retain the historical OOD opt-in behavior.
     """
     from src.data.splits import select_data_directory
-    resolved = resolve_feature_config(select_data_directory(config))
+    resolved = select_data_directory(config)
+    if resolved.get("data", {}).get("representation") == "role_transfer":
+        if not resolved["data"].get("data_dir") or resolved["data"]["split_method"] != "ood":
+            raise ValueError("role_transfer requires a prepared OOD split")
+    else:
+        resolved = resolve_feature_config(resolved)
     data = resolved.setdefault("data", {})
     dataset = _dataset_key(str(data.get("dataset")))
     spec = DATASETS[dataset]
@@ -918,6 +923,11 @@ class SplitAssignment:
 def split_metadata(config: Mapping[str, Any], assignment: SplitAssignment) -> Dict[str, Any]:
     """Report whether validation is independent, absent, legacy, or aliases test."""
     data = config["data"]
+    if data.get("representation") == "role_transfer":
+        return {"validation_source": "grouped_inner_cv", "validation_sampling_unit": "molecule",
+                "train_validation_overlap_rows": 0, "validation_test_overlap_rows": 0,
+                "train_test_overlap_rows": len(set(assignment.row_indices["train"]) &
+                                               set(assignment.row_indices["test"]))}
     source = ("test" if data["split_method"] == "ood" else
               "training_subset_10_percent" if data.get("legacy_validation_subset") else
               "independent_split" if assignment.row_indices["val"] else "none")
@@ -1250,10 +1260,14 @@ class ReactionTaskDataModule(pl.LightningDataModule):
 
     @property
     def feature_dim(self) -> int:
+        if hasattr(self, "profiles"):
+            return self.tasks["train"][0]["rxnfp"].shape[1]
         return int(self.config["features"]["embedding_dim"])
 
     @property
     def feature_metadata(self) -> Dict[str, Any]:
+        if hasattr(self, "profiles"):
+            return {"representation": "role_transfer", "role": self.profiles["encoder"]["role"]}
         return {"representation": self.config["data"]["representation"],
                 "signature": feature_signature(self.config), "cache_version": self.feature_cache_version}
 
@@ -1302,6 +1316,48 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             name: frame.iloc[indices].copy()
             for name, indices in row_indices.items()
         }
+        if self.config["data"]["representation"] == "role_transfer":
+            from src.features.role_transfer import canonical
+            from src.models.role_transfer import fit_profiles, role_task, select_model
+
+            data = self.config["data"]
+            role = data["ood_type"]
+            fields = ["reactants", *data["categorical_conditions"]]
+            if role not in fields or continuous:
+                raise ValueError("Role transfer requires a molecular OOD field and SMILES conditions")
+            train, test = split_frames["train"], split_frames["test"]
+            if set(train[role].map(canonical)) & set(test[role].map(canonical)):
+                raise ValueError(f"Shared {role} in train and test")
+            columns = [k for k in fields if k != role]
+            if self.saved_preprocessing is None:
+                # The selector receives only outer training rows, with all unrelated
+                # fields (including product, row IDs and internal metadata) removed.
+                development = train[[role, *columns, "yield"]]
+                with torch.random.fork_rng(devices=[]):
+                    self.selection = select_model(development, role, columns, self.config)
+                self.config["model"].update(self.selection["selected"])
+                self.profiles = fit_profiles(development, role, columns, self.config["model"])
+            else:
+                self.profiles = self.saved_preprocessing
+            enc = self.profiles["encoder"]
+            if role != enc["role"] or columns != list(enc["others"]):
+                raise ValueError("Checkpoint molecular roles differ from the prepared split")
+            self.frame, self.split_assignment, self.resolved_columns = frame, assignment, resolved
+            self.split_row_counts = {k: len(v) for k, v in row_indices.items()}
+            for name in ("train", "test"):
+                rows = split_frames[name]
+                task = role_task(self.profiles, rows, training=name == "train")
+                if name == "test":
+                    task["y"] = torch.tensor(rows["yield"].to_numpy()[:, None], dtype=torch.float64)
+                task.update(task_id=role, row_id=torch.tensor(row_indices[name]),
+                            condition_labels=rows[role].tolist())
+                self.tasks[name] = [task]
+            # The prepared manifest has a legacy val=test alias. Validation now
+            # happens strictly inside train, so never expose that alias as a task.
+            self.tasks["val"] = []
+            self.split_row_counts["val"] = 0
+            self.split = {"train": [role], "test": [role], "val": []}
+            return
         self._build_tasks(frame, resolved, continuous, assignment, embeddings, row_indices, row_cores, legacy,
                           split_frames)
 
@@ -1531,7 +1587,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             "split_group": self.config["data"].get("split_group"),
             "split_seed": int(self.config["data"].get("split_seed", self.config["seed"])),
             "split_dir": self.config["paths"]["split_dir"],
-            "training_unit": "global_task" if global_task else "task",
+            "training_unit": "global_task" if global_task or hasattr(self, "profiles") else "task",
             "use_context": bool(self.config["data"].get("use_context", True)),
             "batch_size_setting": self.batch_size_setting,
             "batch_size": self.batch_size,

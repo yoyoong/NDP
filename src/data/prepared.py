@@ -43,6 +43,20 @@ def save_prepared_metadata(config, frame, resolved, continuous):
             json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"))
 
 
+def read_prepared_table(directory, manifest, stage):
+    """Read and validate a CSV in its original manifest order."""
+    path = directory / f"{stage}.csv"
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path}; run python -m src.data.prepare_data --config configs/data.yaml")
+    contents = path.read_bytes()
+    if hashlib.sha256(contents).hexdigest() != manifest["prepared"]["csv_sha256"][stage]:
+        raise ValueError(f"Prepared CSV changed after feature preparation: {path}; restore it or prepare a new split")
+    table = pd.read_csv(io.BytesIO(contents), keep_default_na=False)
+    if len(table) != len(manifest["row_indices"][stage]) or not {"reactants", "product", "yield"} <= set(table):
+        raise ValueError(f"Prepared CSV row count or columns are invalid: {path}")
+    return table
+
+
 def load_prepared_data(config):
     from src.data.dataset import MISSING_CATEGORY, SplitAssignment, resolve_split_ratios, validate_split_rows
     from src.features.extract_features import load_feature_caches
@@ -57,16 +71,7 @@ def load_prepared_data(config):
     requested, effective = resolve_split_ratios(config)
     stages = {}
     for stage in artifact_stages(config):
-        path = directory / f"{stage}.csv"
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing {path}; run python -m src.data.prepare_data --config configs/data.yaml")
-        contents = path.read_bytes()
-        if hashlib.sha256(contents).hexdigest() != prepared["csv_sha256"][stage]:
-            raise ValueError(f"Prepared CSV changed after feature preparation: {path}; restore it or prepare a new split")
-        table = pd.read_csv(io.BytesIO(contents), keep_default_na=False)
-        if len(table) != len(indices[stage]) or not {"reactants", "product", "yield"} <= set(table):
-            raise ValueError(f"Prepared CSV row count or columns are invalid: {path}")
-        stages[stage] = table
+        stages[stage] = read_prepared_table(directory, manifest, stage)
     if len({tuple(table.columns) for table in stages.values()}) != 1:
         raise ValueError(f"Prepared CSV stages have different columns: {directory}")
     for column in stages["train"].columns:
@@ -87,5 +92,8 @@ def load_prepared_data(config):
         requested = effective = [len(indices[stage]) / len(frame) for stage in ("train", "val", "test")]
     assignment = SplitAssignment(indices,
         {name: sorted(frame.iloc[rows].task_id.unique()) for name, rows in indices.items()}, requested, effective)
+    if config["data"]["representation"] == "role_transfer":
+        # The projection and vocabularies depend on this fold's training rows.
+        return frame, prepared["resolved_columns"], continuous, assignment, None, None
     embeddings, _, reactions = load_feature_caches(config, frame, assignment, return_reactions=True)
     return frame, prepared["resolved_columns"], continuous, assignment, embeddings, reactions

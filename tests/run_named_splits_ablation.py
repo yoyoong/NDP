@@ -742,6 +742,10 @@ def run(args,plan):
     report(args,plan)
 
 
+def device_flags(plan):
+    return f"--gpu {plan['gpus'][0]}" if plan.get("gpus") else "--cpu"
+
+
 def report(args,plan):
     import yaml
     output=Path(args.output)
@@ -822,7 +826,7 @@ def report(args,plan):
                   f"mean R2={w['result']['r2_mean']:.6f}" for w in winners],"",
         "Retrain all splits using the frozen training protocol:",
         f"python -m src.scripts.run_yield_prediction --config {output/'best_training_config.yaml'} "
-        f"--splits {' '.join(s['split'] for s in plan['splits'])} --runs 1 --start-seed 2026 --gpu {plan['gpus'][0]} "
+        f"--splits {' '.join(s['split'] for s in plan['splits'])} --runs 1 --start-seed 2026 {device_flags(plan)} "
         f"--output-dir outputs/ndp_named_splits/{output.name}_best",
         "For those new checkpoints, evaluate with the selected sampler recorded in best_pipeline_config.yaml."]
     (output/"report.txt").write_text("\n".join(lines)+"\n")
@@ -837,7 +841,7 @@ def chinese_report(output,plan,summary,comparison,selected):
     verification=read(output/"verification.json") if (output/"verification.json").exists() else {}
     mean=verification.get("native_mean_r2",best["r2_mean"])
     names=" ".join(row["split"] for row in plan["splits"])
-    gpu=plan["gpus"][0]
+    device=device_flags(plan)
     try:relative=str(output.relative_to(ROOT))
     except ValueError:relative=str(output)
     m,t,e,d=selected["model"],selected["training"],selected["evaluation"],selected["diffusion"]
@@ -871,12 +875,12 @@ def chinese_report(output,plan,summary,comparison,selected):
         "完整候选见all_candidates.csv，采样一致性确认见native_sampling_results.csv，逐划分checkpoint索引见best_per_split.csv。",
         "","## 使用已有最佳模型","","```bash","python -m src.general_yield_prediction \\",
         f"  --config {relative}/best_saved_configs/Halide_I.yaml \\",
-        f"  --output-dir {relative}/saved_evaluation/Halide_I --gpu {gpu}","```","",
+        f"  --output-dir {relative}/saved_evaluation/Halide_I {device}","```","",
         "原预测入口核验的CSV与标准图片位于native_evaluation/<split>/。保存配置的输出目录位于本轮目录，复用checkpoint时也不会把预测输出写回上一轮目录。",
         "","## 从头复现统一配置","","必须显式指定--start-seed 2026；原批处理入口的数据准备种子默认42。这里列出实际划分，不使用--splits all。","",
         "```bash","python -m src.scripts.run_yield_prediction \\",
         f"  --config {relative}/best_pipeline_config.yaml \\",f"  --splits {names} \\",
-        f"  --representation {selected['data']['representation']} --runs 1 --start-seed 2026 --gpu {gpu} \\",
+        f"  --representation {selected['data']['representation']} --runs 1 --start-seed 2026 {device} \\",
         f"  --output-dir outputs/ndp_named_splits/{output.name}_best","```","","## 核验与适用范围",""]
     if verification.get("complete"):
         lines += [f"{verification['checked_scored_runs']}份评分记录的测试行ID、种子和整体指标审计通过；原general_yield_prediction入口已复核{verification['native_checked_splits']}个划分。",
