@@ -53,13 +53,6 @@ class NeuralDiffusionProcess(nn.Module):
         self.validation_seed = int(training_cfg.get("validation_seed", 42))
         self.diffusion = GaussianDiffusion(**{k:v for k,v in diffusion_cfg.items()
             if k in {"steps", "beta_start", "beta_end", "schedule", "prediction_type"}})
-        enc = (preprocessing or {}).get("encoder", {})
-        if enc.get("mode") in ("graph", "hybrid"):
-            # Learn local graph filters jointly with the diffusion loss.
-            width = model_cfg["atom_hidden_dim"]
-            self.atom_encoder = nn.Sequential(nn.Linear(len(enc["atom_center"]), width),
-                                              nn.SiLU(), nn.Linear(width, width, bias=False))
-            rxnfp_dim += width
         self.denoiser = JointDenoiser(rxnfp_dim, self.numeric_dim, vocab_sizes,
             hidden=int(model_cfg.get("hidden_dim",128)), heads=int(model_cfg.get("num_heads",4)),
             layers=int(model_cfg.get("layers",3)), embedding_dim=int(model_cfg.get("condition_embedding_dim",16)),
@@ -99,11 +92,7 @@ class NeuralDiffusionProcess(nn.Module):
         cats = {n:task["categorical"][n][indices].unsqueeze(0) for n in self.names}
         core = task["rxnfp"]
         core = core.expand(len(task["continuous"]),-1) if core.ndim==1 else core
-        core = core[indices]
-        if hasattr(self, "atom_encoder"):
-            molecules = task["atom_pool"] @ self.atom_encoder(task["atom_features"])
-            core = torch.cat((core, molecules[task["molecule_ids"][indices]]), dim=-1)
-        return core.unsqueeze(0), numeric, cats
+        return core[indices].unsqueeze(0), numeric, cats
 
     def context(self, task, indices):
         if not len(indices):
@@ -186,37 +175,6 @@ class NeuralDiffusionProcess(nn.Module):
             losses={**losses,"loss":loss+self.terminal_yield_loss_weight*terminal,
                     "terminal_yield_loss":terminal}
         return losses
-
-    @classmethod
-    def from_yield_task(cls, task, config, preprocessing=None):
-        """Construct the regular forward NDP for a pooled experimental table."""
-        sizes = {k: int(v.max()) + 1 for k, v in task["categorical"].items()}
-        return cls(config["model"], config["diffusion"], config["training"], sizes,
-                   list(sizes), 0, task["rxnfp"].shape[1], evaluation_cfg=config["evaluation"],
-                   preprocessing=preprocessing)
-
-    def fit_yield_steps(self, task):
-        """Fixed-budget updates with replacement, without validation-set selection."""
-        cfg = self.training_cfg
-        opt = torch.optim.AdamW(self.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, cfg["steps"], eta_min=cfg["min_lr"])
-        empty = torch.empty(0, dtype=torch.long, device=self.device)
-        self.train()
-        for _ in range(cfg["steps"]):
-            idx = torch.randint(len(task["y"]), (cfg["batch_size"],), device=self.device)
-            opt.zero_grad(set_to_none=True)
-            loss = self.loss_for_indices(task, empty, idx, kind="forward")["loss"]
-            if not torch.isfinite(loss):
-                raise FloatingPointError("Nonfinite NDP loss")
-            loss.backward()
-            opt.step()
-            scheduler.step()
-        return self.eval()
-
-    def role_task(self, frame):
-        """Encode raw SMILES with this checkpoint's fitted role and regression."""
-        from src.models.role_transfer import role_task
-        return role_task(self.preprocessing, frame, device=self.device)
 
     def training_task_loss(self,task):
         n=len(task["y"])
@@ -314,13 +272,7 @@ class NeuralDiffusionProcess(nn.Module):
             (target_indices<0).any() or (target_indices>=len(task["continuous"])).any() or
             not len(target_indices)):
             raise ValueError("Targets must be nonempty 1D integer indices within task bounds")
-        draws = self._sample_yield_targets(task,target_indices,num_samples,sampling_steps,eta,sample_batch_size)
-        if "profile_weight" in task:
-            # One deterministic profile per target. Affine blending preserves the
-            # original point estimate while allowing ordinary sample reporting.
-            weight = task["profile_weight"][target_indices]
-            draws = (1 - weight) * draws + weight * task["profile"][target_indices]
-        return draws
+        return self._sample_yield_targets(task,target_indices,num_samples,sampling_steps,eta,sample_batch_size)
 
     def _sample_yield_targets(self,task,target_indices,num_samples,sampling_steps,eta,sample_batch_size,
                              *,memory=None):

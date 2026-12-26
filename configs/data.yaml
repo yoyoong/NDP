@@ -12,7 +12,7 @@ data:
   # Same semantic names across datasets: reactants, catalyst, ligand, base,
   # solvent, additive, reagent, product, reaction, temperature, time, etc.
   ood_type: reactants
-  ood_tag: Pyridyl  # Leaf directory for data, checkpoints and outputs.
+  ood_tag: Nonpyridyl  # Leaf directory for data, checkpoints and outputs.
   # Set exactly one nonempty list. The other side is the complement.
   # reactants matches ANY listed molecular SMILES, after canonicalization.
   ood_values:
@@ -34,7 +34,7 @@ features:
   categorical_conditions: null
   continuous_conditions: null
   inputs:
-    include_conditions: true
+    include_conditions: false
     agent_columns: [reagent, catalyst, ligand, base, solvent, additive]
     smiles_mappings: {}
   condition_embedding_dims:

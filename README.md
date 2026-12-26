@@ -530,39 +530,28 @@ python -m src.scripts.run_yield_prediction --splits all --representation drfp --
 
 命名划分优先读取 `data/buchwald_hartwig_ahneman/<split_name>/`，五种底物划分也兼容旧的 `OOD_split_reactants/<split_name>/`。运行前检查所有选中划分的元数据、train/test CSV 和所选特征，不要求单独的 val 文件。缺失时先使用 `python -m src.data.prepare_buchwald_hartwig_ahneman --split-name <名称>` 准备；不会在批量训练过程中生成数据。
 
-每个命名划分直接使用已准备的实验行，默认只训练和预测 1 次；因此 `--splits all` 默认训练 13 个模型。`--start-seed` 可覆盖训练种子，默认来自数据准备配置（当前为 42）。只有显式设置 `--runs` 大于 1 时才使用连续的训练和采样种子重复运行，同一个命名划分的成员始终不变。普通命名划分沿用 `val=test` 设置。`role_transfer` 禁用这份验证集，固定训练步数。预测入口始终不微调。默认输出为 `outputs/ndp_named_splits/buchwald_hartwig_ahneman/<representation>/`，各划分分别保存配置、权重和预测结果；`metrics.csv` 和 `summary.csv` 使用 `split` 列记录划分名称，并按划分统计 R²/MAE/RMSE 的均值和总体标准差，单次运行时标准差为 0。
+每个命名划分直接使用已准备的实验行，默认只训练和预测 1 次；因此 `--splits all` 默认训练 13 个模型。`--start-seed` 可覆盖训练种子，默认来自数据准备配置（当前为 42）。只有显式设置 `--runs` 大于 1 时才使用连续的训练和采样种子重复运行，同一个命名划分的成员始终不变。验证沿用这些 OOD 划分的 `val=test` 设置，预测入口始终不微调。默认输出为 `outputs/ndp_named_splits/buchwald_hartwig_ahneman/<representation>/`，各划分分别保存配置、权重和预测结果；`metrics.csv` 和 `summary.csv` 使用 `split` 列记录划分名称，并按划分统计 R²/MAE/RMSE 的均值和总体标准差，单次运行时标准差为 0。
 
-### 单个分子角色留出的 OOD 产率预测
+### 原始 NDP 的三因素消融
 
-[configs/yield_predict_ood.yaml](configs/yield_predict_ood.yaml) 通过 `data.representation: role_transfer` 启用。角色从准备好的 OOD 目录的 `split.json` 读取。仅用于已知其余分子条件、留出一个分子角色的产率预测。暂不支持数值条件、微调或断点续训。普通预测和微调仍按各自的配置运行。
-
-默认配置复现历史经验公式，设置 `model.max_profile_weight: 0.65`，使用 `rich` 编码、固定岭系数 0.5 和 1,000 次 AdamW 更新。训练期间不选超参数，best 文件保存最后一步。结构词表、中心化、SVD、回归及网络训练只使用本划分的训练行。预测时只需分子输入。
-
-- [结构编码](src/features/role_transfer.py) 对单个异噁唑环提取 C3、C4、C5 取代和羰基信息，并使用经验暴露度评分。对单个芳基氯、溴或碘位点，增加遮蔽卤素后的 Morgan 指纹和 `80/M × (1 − 0.64/√d)`。M 表示离去卤素质量，d 表示相连芳香碳到最近可达芳香氮的图距离，没有可达芳香氮时取无穷大。匹配由分子结构决定。原始 Morgan 指纹在这两种情况下分别乘以 0.25 和 0.15，其余分子保留原比例。
-- [结构回归和融合](src/models/role_transfer.py) 按其余反应条件的训练覆盖率混合局部与共享回归。令 a 为包含均值项的结构插值系数，回归权重为 `0.65 / max(1, ‖a‖₁)²`，其余权重给 NDP。外推越强，回归所占比重越小。
-- **报告限制**　历史开发中曾参考留出集结果选择特征和回归参数。这些经验项缺少独立的机理验证。同一基准的复现实验适用于探索性分析，不能独立证明盲测性能或 SOTA。正式验证应先固定公式及选择规则，再在未参与开发的独立分子组上评估。
-
-[通用版配置](configs/yield_predict_ood_nested.yaml) 另行保留，使用训练集内部按分子身份分组的三折验证。候选为 Morgan、图或混合编码，3 个岭系数和 4 个固定回归权重。图分支联合训练两层原子网络，使用原子属性和三步邻域信息。每折单独拟合预处理和模型，按合并的折外 R² 选优，在外层训练集重训。两套配置的 checkpoint 各自使用对应的编码。
+[独立实验脚本](tests/run_ndp_factorial.py) 比较原始维度与训练集 SVD、可学习 Embedding 与固定 One-hot、纯 NDP 与自适应 Ridge 融合。复用 [原始 NDP 配置](configs/yield_predict.yaml) 和模型类，使用 CPU 多进程。常规 train.py 和通用预测入口无需加载消融脚本。
 
 ```bash
-# 固定经验公式，单个 Halide_I 划分
-python train.py --config configs/yield_predict_ood.yaml --cpu
-python -m src.general_yield_prediction --cpu \
-  --config checkpoints/buchwald_hartwig_ahneman/OOD_split_reactants/Halide_I/config-role_transfer.yaml
+# 小规模流程检查
+python tests/run_ndp_factorial.py --smoke --workers 4
 
-# 13 个 Ahneman 划分
-python -m src.scripts.run_yield_prediction --config configs/yield_predict_ood.yaml --splits all --cpu
-
-# 41 个划分，固定种子 2026。加 --full 同时执行消融和五种子复验
-python scripts/reproduce_role_transfer.py --workers 8
-
-# 通用版三折选参和消融
-python scripts/reproduce_role_transfer.py --config configs/yield_predict_ood_nested.yaml --full --workers 8
+# 完整复现 41 个划分，再从逐行预测复算所有指标
+python tests/run_ndp_factorial.py --workers 8
+python tests/summarize_ndp_factorial.py
 ```
 
-[复现脚本](scripts/reproduce_role_transfer.py) 读取 Ahneman 的 13 个命名划分，以及 Rinehart、Neves、Nielsen 的 `Random_split_70_30/Random1`。还原全表时对旧的验证重复行去重。Rinehart 和 Neves 的催化剂、Rinehart 的芳基和胺分别按分子身份做五折，Ahneman 的配体和 Nielsen 的碱逐个留出。每个划分独立训练。
+可用 `--phase select` 和 `--phase evaluate` 分开执行。默认目录为 `outputs/ablation/ndp_factorial`，短流程使用独立的 `smoke` 子目录。若只跑部分划分，可加 `--splits Halide_I Test1 --output outputs/ablation/ndp_subset`，汇总时传入相同的 `--output`。重复运行前请注意指定独立目录。
 
-可分开运行 `--phase select` 和 `--phase evaluate`。第一步冻结参数，经验版直接使用固定值，通用版执行内部验证。第二步校验配置和训练行摘要后重训并评估。可用 `--splits Halide_I Test2 rinehart_1` 运行子集。默认输出分别为 `outputs/ablation/role_empirical/` 和 `outputs/ablation/role_nested/` 下的 `main/` 或 `full/`，子集另存至 `subset/`。保留历史实验时请指定新的 `--output-dir`。
+- **输入**　实验仅从 CSV 中读取反应物、分子条件和监督目标。保留 role-aware Morgan 的 12,294 维布局，产物块置零，重新计算差分和计数。常规训练使用的缓存不变。SVD 仅在本次训练行上拟合，中心化后最多保留 256 个非零主方向。无 SVD 组保留原始特征，训练时跳过恒零列的计算，在预测时补回这些列对第一层的贡献。
+- **条件**　两组都只从训练集建词表，未见类别映射到缺失类别。One-hot 组用冻结单位矩阵，补零至 64 维，保留原输入层尺寸。Embedding 组学习同宽的向量。
+- **划分**　Ahneman 的 13 个命名划分和 4 个配体划分按反应物分任务。另从 Rinehart、Neves、Nielsen 的 Random1 还原实验表，去掉重复行号，按分子身份留出催化剂、芳基、胺或碱，得到 24 个划分。这 24 个划分沿用原随机数据的整表打乱分批训练。所有测试集均按目标角色分子留出。每个划分按全部测试行计算一次 R²，最后对 41 项等权平均。
+- **选择与评估**　每个外层训练集按目标分子身份做固定种子的分组留出，取最多五折中的第一折验证。早停只用内部验证 R²。选中轮次后，在内部训练行上用相同的指纹和独热条件拟合 Ridge，验证集上在 0.03、0.3、3、30 中选正则系数，并按最小平方误差计算限制在 [0,1] 的融合权重。全部组合冻结后用完整训练集重新拟合预处理、NDP 和 Ridge，测试预测不读取测试标签。消融脚本不使用原始 OOD 的 val=test 别名。
+- **输出**　`selection.csv` 记录每个输入方案的训练轮次、Ridge 正则及权重。`factorial_means.csv` 给出八组指标，`paired_changes.csv` 给出固定其他因素的配对比较，`validation_selected.csv` 给出各划分仅根据内部验证所选的结果。子目录保存逐行的 NDP、Ridge 和融合预测。复现实验会重新训练，不保存模型权重。
 
 ## Perera/substrate 消融实验
 
