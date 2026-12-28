@@ -17,7 +17,7 @@ SOURCE_PATHS = ("raw_data", "processed_data", "reagent_dictionary", "predefined_
 
 
 def artifact_stages(config):
-    """OOD validation aliases test in memory; no duplicate val file is saved."""
+    """OOD caches store train/test only. Yield validation rows come from train at runtime."""
     data = config["data"]
     return ("train", "test") if data["split_method"] == "ood" or data.get("split_name") else STAGES
 

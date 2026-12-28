@@ -193,12 +193,12 @@ Ahneman 原工作簿的预设划分使用专用脚本，可同时指定多个 sp
 | Nonpyridyl | electrophile + nucleophile | 6 / 9 |
 | random（包括 FullCV） | 每个集合一个全局任务 | 1 / 1 |
 
-输出直接放在 data/buchwald_hartwig_ahneman/<split_name>/，包含 train.csv、test.csv、split.json 和 rxnfp/、drfp/、role_aware_morgan/ 下的 train.pt、test.pt。CSV 仅保存反应物、产物、条件和产率；已有 CSV 和有效特征复用，--rebuild-features 仅重建特征。FullCV 不设独立验证集；其余 OOD 划分沿用 test 作为内存中的 val，无重复 val.csv/val.pt。训练和评估将 data.data_dir 指向该目录，并用 data.representation 选择特征即可，例如：
+输出直接放在 data/buchwald_hartwig_ahneman/<split_name>/，包含 train.csv、test.csv、split.json 和 rxnfp/、drfp/、role_aware_morgan/ 下的 train.pt、test.pt。CSV 仅保存反应物、产物、条件和产率；已有 CSV 和有效特征复用，--rebuild-features 仅重建特征。FullCV 不设独立验证集。OOD 产率预测在运行时从训练行随机留出 10% 用于验证，无需生成 val.csv 或 val.pt。训练和评估将 data.data_dir 指向该目录，并用 data.representation 选择特征即可，例如：
 
     python train.py --config configs/ndp_yield_finetune.yaml --data-dir data/buchwald_hartwig_ahneman/Test1 --representation drfp --gpu 2
 
 三个模型模板仅保留 data.data_dir、representation 和任务/Context 加载参数。random 模板默认选 Ahneman/Random1 的 role_aware_morgan，两个 OOD 模板默认选 Ahneman/OOD_split_reactants/Halide_Br 的 drfp。特征输入设置来自所选划分的元数据；默认 include_conditions: false，适用于产率与联合条件生成。调整特征参数需要重新运行准备脚本，历史使用 include_conditions: true 的检查点需保留原特征设置。
-训练仅从 train 更新参数。random 按独立 val 选择 EMA checkpoint；若 validation 比例为 0，则不验证、不早停，保存最后一轮 EMA。ood 直接用 test 验证及选择 checkpoint，与所复现的外推实验流程一致，元数据标记 validation_source: test：
+训练仅从 train 更新参数。random 按独立 val 选择 EMA checkpoint；若 validation 比例为 0，则不验证、不早停，保存最后一轮 EMA。使用 configs/yield_predict.yaml 时，OOD 产率训练先按 min_task_size 过滤，再从原训练行中随机留出 10% 验证，仅用剩下的行训练。测试行不参与选模。联合扩散保留原有验证策略。
 
     python train.py --config configs/ndp_yield_random.yaml --gpu 2 --run-name my-yield-random
     python train.py --config configs/ndp_yield_finetune.yaml --gpu 2
@@ -210,7 +210,7 @@ Ahneman 原工作簿的预设划分使用专用脚本，可同时指定多个 sp
       --data-dir data/buchwald_hartwig_neves/Random_split_70_30/Random2 --representation drfp \
       --gpu 2 --run-name neves-random2
 
-training.max_epochs 控制训练总轮数，training.check_val_every_n_epoch 控制每隔多少轮验证，与原项目同名；最后一轮总会验证。当前分别为：random 产率 500 轮/每 25 轮验证，OOD 产率 100 轮/每 100 轮验证，joint 1500 轮/每 50 轮验证。OOD 的 100 轮来自本次最多 600 轮训练中的验证集选择，不能直接推广为其他数据集的最佳轮数。旧配置中的 validate_every_n_epochs 仍可读取。
+training.max_epochs 控制训练总轮数，training.check_val_every_n_epoch 控制每隔多少轮验证，与原项目同名；最后一轮总会验证。默认产率配置最多训练 1000 轮，每 10 轮验证一次。旧配置中的 validate_every_n_epochs 仍可读取。
 
 进度条参考 ReactBridge 使用的 Lightning 默认行为：训练始终复用同一行，切换 epoch 时重置本轮 batch 进度并更新 epoch 编号，显示 train/loss 和累计 step。验证时在下一行临时显示独立进度条，以验证任务数为总量；验证结束后清除该行，并把 val/r2 和最佳 R² 更新到训练条上。训练结束后保留最终一行。training.enable_progress_bar: false 可关闭两类进度条。training.patience 按验证次数计算早停，默认 50；null 关闭早停。模型选择仍使用 EMA 模型的验证 R²。
 
@@ -243,7 +243,7 @@ experiment_name 是非空的单个文件名/目录标签，不能包含路径分
 
 ## 数据划分与少量 Context
 
-独立准备脚本导出 train/val/test CSV，并生成三种特征。训练和评估只读这些文件，不读取原始表格、不重新划分或提取特征；文件缺失或不兼容时提示先运行准备脚本。
+独立准备脚本导出 train/val/test CSV，并生成三种特征。训练和评估只读这些文件，保留原始测试集成员，无需读取原始表格或重新提取特征；文件缺失或不兼容时提示先运行准备脚本。
 已有的划分 CSV 保留，只补齐缺失的阶段文件；三份 CSV 都存在时跳过 CSV 构造和写入。
 同一数据集先按方法和比例分组，再保存编号划分；不同 seed、比例或任务定义使用不同目录，相同定义再次运行时复用原目录。
 random 编号按首次保存顺序分配，例如 Random1、Random2；OOD 使用 data.ood_tag 作为末级目录名，例如 Halide_Br；目录内的 split.json 记录划分定义、实验行归属、任务信息及共享特征配置；CSV 的校验和保证其与特征行顺序一致。
@@ -290,7 +290,7 @@ CSV 仅保存 `reactants`、`product`、数据中已有的条件列以及归一�
 
 configs/data.yaml 的 random_split_ratios 仅用于 random，支持一个 [train, val, test] 三元组或多个三元组的列表。三个比例之和必须为 1，train 和 test 必须非零。新生成的 train/val/test 按实验行随机划分且互不重叠；validation=0 时不再抽取训练子集，val.csv/val.pt 保留为空。非零 validation 的目录包含三个百分比，例如 Random_split_70_15_15；零 validation 使用 Random_split_70_30。random_split_num 控制每个比例下的划分份数，种子为 seed、seed+1、……。每组从 Random1 编号。
 
-OOD 不使用 random_split_ratios 或 random_split_num。它按 ood_type 和 ood_values 的指定值确定成员，训练集和测试集为补集，validation 在内存中直接引用 test，不额外保存 val.csv 或 val.pt。目录按字段分组，例如 OOD_split_reactants/Halide_Br、OOD_split_catalyst/<ood_tag>。修改随机种子不改变 OOD 划分；ood_tag 必填，作为 data、checkpoints、outputs 的末级目录名。修改所选值时需要换一个标签；已有标签对应不同划分时会报错，防止误用缓存。相同标签和配置复用原目录，不覆盖已有 CSV 或特征。标签必须是单个非空文件夹名，不能包含路径分隔符或使用 .、..。历史没有标签字段的 OOD 清单仍可通过 data_dir 加载，标签取现有目录名。
+OOD 不使用 random_split_ratios 或 random_split_num。它按 ood_type 和 ood_values 的指定值确定成员，训练集和测试集为补集，缓存清单中的 val 兼容旧格式，指向 test，无单独 val.csv 或 val.pt。产率模型加载后从训练行建立验证集，使用对应的训练特征。目录按字段分组，例如 OOD_split_reactants/Halide_Br、OOD_split_catalyst/<ood_tag>。修改随机种子只影响内部抽样和训练采样，外层 OOD 划分保持不变；ood_tag 必填，作为 data、checkpoints、outputs 的末级目录名。修改所选值时需要换一个标签；已有标签对应不同划分时会报错，防止误用缓存。相同标签和配置复用原目录，不覆盖已有 CSV 或特征。标签必须是单个非空文件夹名，不能包含路径分隔符或使用 .、..。历史没有标签字段的 OOD 清单仍可通过 data_dir 加载，标签取现有目录名。
 
 旧 random 划分仍可由 data_dir 读取，保留已保存的成员和历史 validation 策略；新规则使用独立的划分身份，不改写历史数据。如果同一随机种子同时存在新旧版本，批量训练脚本优先选择新版本。旧的 substrate/catalyst 等任务比例划分需要通过 ood_type 和 ood_values 重新准备。USPTO 继续使用源文件固定的 train/val/test，random_split_num 必须为 1。
 准备保留全部任务，训练的 min_task_size 只过滤加载的任务，不改变保存的划分及特征。特征向量在同一数据集的不同比例、种子和 OOD 划分之间复用。
@@ -431,7 +431,7 @@ evaluation:
 
 finetune 不能保证每个任务和每次 Context 抽样均改善，也不能单独解决预测区间过窄的问题。应根据独立验证集决定是否开启及约束强度。
 
-新 random 划分的 validation 为 0 时，val 为空且训练关闭验证和早停；ood 的验证数据直接来自 test。data_summary.json 与检查点会记录验证来源及集合重叠行数，区分这两种实验设置。
+新 random 划分的 validation 为 0 时，val 为空且训练关闭验证和早停；使用默认产率配置时，OOD 的验证来源为 `training_holdout_10_percent`。`data_summary.json` 记录抽样种子和三个集合之间的重叠行数。续训须使用相同的验证行和选模协议。
 
 ## 评估输出与图片
 
@@ -530,7 +530,21 @@ python -m src.scripts.run_yield_prediction --splits all --representation drfp --
 
 命名划分优先读取 `data/buchwald_hartwig_ahneman/<split_name>/`，五种底物划分也兼容旧的 `OOD_split_reactants/<split_name>/`。运行前检查所有选中划分的元数据、train/test CSV 和所选特征，不要求单独的 val 文件。缺失时先使用 `python -m src.data.prepare_buchwald_hartwig_ahneman --split-name <名称>` 准备；不会在批量训练过程中生成数据。
 
-每个命名划分直接使用已准备的实验行，默认只训练和预测 1 次；因此 `--splits all` 默认训练 13 个模型。`--start-seed` 可覆盖训练种子，默认来自数据准备配置（当前为 42）。只有显式设置 `--runs` 大于 1 时才使用连续的训练和采样种子重复运行，同一个命名划分的成员始终不变。验证沿用这些 OOD 划分的 `val=test` 设置，预测入口始终不微调。默认输出为 `outputs/ndp_named_splits/buchwald_hartwig_ahneman/<representation>/`，各划分分别保存配置、权重和预测结果；`metrics.csv` 和 `summary.csv` 使用 `split` 列记录划分名称，并按划分统计 R²/MAE/RMSE 的均值和总体标准差，单次运行时标准差为 0。
+每个命名划分直接使用已准备的实验行，默认只训练和预测 1 次；因此 `--splits all` 默认输出 13 个模型。`--start-seed` 可覆盖训练种子，默认来自数据准备配置（当前为 42）。只有显式设置 `--runs` 大于 1 时才使用连续的训练和采样种子重复运行，同一命名划分的外层测试成员保持不变。每次保留验证集 R² 最高的 EMA 权重，预测入口始终不微调。默认输出为 `outputs/ndp_named_splits/buchwald_hartwig_ahneman/<representation>/`，各划分分别保存配置、权重和预测结果；`metrics.csv` 和 `summary.csv` 使用 `split` 列记录划分名称，并按划分统计 R²/MAE/RMSE 的均值和总体标准差，单次运行时标准差为 0。
+
+### OOD 产率模型选模与消融
+
+先按 `min_task_size` 过滤。用 `seed` 在全部可用训练行中无放回随机抽取 10%（向上取整，至少 2 行，至少留 1 行训练）。允许多个任务进入验证集，也允许同一任务的不同实验行分别进入训练和验证。仅用剩余训练行拟合条件词表、连续条件统计量和模型参数。把所有验证任务的预测汇总后计算整体 R²，保留分数最高的 EMA 权重，验证行始终不回流训练。训练目录下的 `training_holdout.json` 可核对三个集合在原数据中的行索引。
+
+以下实验使用 Ahneman 的 10 个命名划分，排除 Halide_Cl、Nonpyridyl、Plate2，保留 Plate2_new。固定种子 2026，使用已缓存的 role_aware_morgan，无 Context。每个划分内固定留出行，各划分 R² 等权平均。
+
+```bash
+python tests/run_holdout_ablation.py --cpu-workers 80 --evaluate-screen
+# 或在空闲 GPU 上运行，指定单独的输出目录
+python tests/run_holdout_ablation.py --gpus 0 1 --output outputs/ablation/holdout_gpu --evaluate-screen
+```
+
+脚本先对基线和单因素变体各训练 200 轮，再对基线、验证排名前五的变体和至多三个正向改动的组合执行完整训练。以完整训练的平均验证 R² 确定配置，写入 `frozen.json` 和 `best_config.yaml` 后才评估测试集。`--evaluate-screen` 会额外输出短训练的测试指标。默认输出目录为 `outputs/ablation/ahneman_holdout10_2026`，其中 `summary.csv` 为完整训练的配置对比，`test.csv` 为逐划分结果，`screen/` 保存短训练结果。
 
 ### 原始 NDP 的三因素消融
 

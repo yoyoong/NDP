@@ -23,22 +23,23 @@ model:
 
 diffusion:
   mode: yield # 仅预测产率，反应条件作为已知输入。
-  prediction_type: v # 去噪学习目标：x0（原值）/ epsilon（噪声）/ v（两者的组合）。
+  prediction_type: x0 # 去噪学习目标：x0（原值）/ epsilon（噪声）/ v（两者的组合）。
   steps: 200 # 训练扩散过程的总时间步数。
   schedule: linear # 噪声日程：linear / cosine。
   beta_start: 0.1 # linear 日程首步的噪声强度；cosine 不使用此值。
   beta_end: 0.5 # linear 日程末步的噪声强度；组合需满足末端 alpha_bar <= 0.01。
 
 training:
+  # OOD 从原训练集跨任务随机留出 10% 的行，仅用于验证，按整体 R² 选模。
   max_epochs: 1000 # 最多训练的轮数。
   check_val_every_n_epoch: 10 # 每隔多少轮验证并选择最佳模型；最后一轮也会验证。
-  patience: 50 # 连续多少次验证未提高 R² 后早停；null 表示关闭早停。
+  patience: 50 # 验证 R² 连续未提高的早停等待次数。
   enable_progress_bar: true # 是否显示训练进度条。
   lr: 0.0001 # AdamW 学习率。
   weight_decay: 0.0001 # AdamW 权重衰减，抑制参数过大。
-  ema_decay: 0.0 # 验证模型的参数滑动平均系数；0 表示直接使用当前权重。
+  ema_decay: 0.95 # 验证模型的参数滑动平均系数；0 表示直接使用当前权重。
   max_target_points: 128 # 单个训练任务一次最多使用的目标实验数。
-  task_batch_size: 1 # 每次参数更新合并的训练任务/片段数量。
+  task_batch_size: 4 # 每次参数更新合并的训练任务/片段数量。
   gradient_clip_val: 1.0 # 梯度范数上限，限制过大的更新。
   validation_samples: 8 # 验证时每条实验生成的产率样本数，取均值计算 R²。
   yield_loss_weight: 1.0 # 产率扩散损失的权重。

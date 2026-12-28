@@ -110,7 +110,7 @@ def named_jobs(names, data_root, dataset, representation, output, start_seed, ru
             raise ValueError(f"Split metadata does not match {dataset}/{name}: {directory}")
         if manifest.get("prepared", {}).get("version") != 1:
             raise ValueError(f"Missing preparation metadata: {directory}. {hint}")
-        # OOD validation aliases test in memory; it has no separate val files.
+        # OOD caches store train/test only. Yield validation rows come from train at runtime.
         for stage in ("train", "test"):
             for path in (directory / f"{stage}.csv", directory / representation / f"{stage}.pt"):
                 if not path.is_file():
@@ -411,6 +411,8 @@ def main(argv=None):
                            help="For example: 70:30 50:50 5:95; default: data config ratios")
     selection.add_argument("--splits", "--split-name", nargs="+", type=parse_named_split,
                            help=f"Named Ahneman splits: {', '.join(NAMED_SPLITS)}, or all")
+    parser.add_argument("--exclude-splits", nargs="+", type=parse_named_split,
+                        help="Omit specific named splits from --splits all")
     parser.add_argument("--runs", type=int,
                         help="Independent models per group (default: 1 for --splits, 5 for random ratios)")
     parser.add_argument("--start-seed", type=int,
@@ -429,6 +431,12 @@ def main(argv=None):
     operation.add_argument("--resume", action="store_true", help="Compatibility flag; also overwrite results and restart all runs")
     operation.add_argument("--aggregate-only", action="store_true", help="Recalculate tables from a fully completed experiment")
     args = parser.parse_args(argv)
+    if args.exclude_splits:
+        if args.splits != ["all"] or "all" in args.exclude_splits:
+            parser.error("--exclude-splits requires --splits all and individual split names")
+        args.splits = [name for name in NAMED_SPLITS if name not in args.exclude_splits]
+        if not args.splits:
+            parser.error("At least one named split must remain")
     for key in ("runs", "max_epochs", "num_samples", "sampling_steps", "evaluation_repeats"):
         value = getattr(args, key)
         if value is not None and value < 1:

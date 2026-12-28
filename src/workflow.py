@@ -421,6 +421,17 @@ def epoch_batches(tasks, *, random_split, task_batch_size, max_target_points):
         yield batch
 
 
+def training_state(model, data, training):
+    """Create fresh training tasks, optimizer and EMA for a training run."""
+    decay = float(training.get("ema_decay", 0.995))
+    if not 0 <= decay < 1:
+        raise ValueError("ema_decay must be in [0,1)")
+    tasks = [move_task_to_device(t, model.device) for t in data.tasks["train"]]
+    optimizer = torch.optim.AdamW(model.parameters(), lr=float(training.get("lr", 1e-3)),
+                                  weight_decay=float(training.get("weight_decay", 1e-4)))
+    return tasks, optimizer, deepcopy(model).eval().requires_grad_(False), decay
+
+
 def train_epoch(model, tasks, optimizer, ema, *, random_split, task_batch_size,
                 ema_decay, gradient_clip_val, max_batches=None, on_update=None):
     model.train()

@@ -313,6 +313,18 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
             self.run_cli("--splits", "all", "--aggregate-only")
         run.assert_not_called()
 
+    def test_named_exclusions_keep_plate2_new_and_seed(self):
+        self.prepare_named_splits()
+        with patch.object(batch.subprocess, "run", side_effect=self.fake_subprocess):
+            output = self.run_cli("--splits", "all", "--exclude-splits", "Halide Cl",
+                                  "Nonpyridyl", "Plate2", "--start-seed", "2026")
+        jobs = json.loads((output / "experiment.json").read_text())["jobs"]
+        self.assertEqual([job["split"] for job in jobs], [
+            "Halide_Br", "Halide_I", "Pyridyl", "Test1", "Test2", "Test3", "Test4",
+            "Plate1", "Plate3", "Plate2_new",
+        ])
+        self.assertEqual({job["seed"] for job in jobs}, {2026})
+
     def test_named_aliases_deduplicate_and_dry_run_preserves_outputs(self):
         self.prepare_named_splits()
         with patch.object(batch.subprocess, "run") as run:
@@ -389,7 +401,9 @@ class RandomYieldPredictionScriptTests(unittest.TestCase):
         for options in (("--splits", "all", "Test1"), ("--splits", "Test1", "--dataset", "toy")):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.run_cli(*options)
-        for options in (("--splits", "unknown"), ("--splits", "Test1", "--ratios", "70:30")):
+        for options in (("--splits", "unknown"), ("--splits", "Test1", "--ratios", "70:30"),
+                        ("--exclude-splits", "Plate2"), ("--splits", "all", "--exclude-splits", "all"),
+                        ("--splits", "all", "--exclude-splits", *batch.NAMED_SPLITS)):
             with self.subTest(options=options), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.run_cli(*options)
         self.assertFalse((self.root / "outputs").exists())

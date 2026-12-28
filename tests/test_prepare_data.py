@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import torch
 
-from src.data.dataset import PROJECT_DIR, resolve_dataset_config
+from src.data.dataset import PROJECT_DIR, resolve_dataset_config, yield_validation_holdout
 from src.data.prepare_data import prepare_datasets
 from src.features.extract_features import METHODS
 from src.util.utils import load_config, save_config
@@ -94,7 +94,7 @@ class PrepareDataTests(unittest.TestCase):
         directory = Path(summaries[0]["data_dir"])
         data = prepare(resolve_dataset_config(self.consumer(directory, minimum=3)))
         self.assertEqual(data.config["data"]["split_id"], "Halide_Br")
-        self.assertTrue([len(data.tasks[stage]) for stage in ("train", "val", "test")] == [2, 1, 1])
+        self.assertEqual(data.split_row_counts, {"train": 4, "val": 2, "test": 3})
         config = self.consumer(directory, minimum=4)
         with self.assertRaisesRegex(ValueError, "min_task_size=4"):
             prepare(resolve_dataset_config(config))
@@ -150,6 +150,20 @@ class PrepareDataTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "random_split_ratios"):
                     self.prepare_sources()
 
+    def test_yield_validation_holdout_is_seeded_and_preserves_outer_membership(self):
+        indices = dict(train=list(range(101)), val=[101, 102], test=[101, 102])
+        rows = yield_validation_holdout(indices, 2026)
+        self.assertEqual(rows, yield_validation_holdout(indices, 2026))
+        self.assertNotEqual(rows["val"], yield_validation_holdout(indices, 42)["val"])
+        self.assertEqual(len(rows["val"]), 11)
+        self.assertEqual(len(rows["train"]), 90)
+        self.assertTrue(set(rows["train"]).isdisjoint(rows["val"]))
+        self.assertCountEqual(rows["train"] + rows["val"], indices["train"])
+        self.assertEqual(rows["test"], indices["test"])
+        self.assertEqual(indices["val"], indices["test"])
+        with self.assertRaisesRegex(ValueError, "two validation rows"):
+            yield_validation_holdout(dict(train=[1, 2], test=[3]), 2026)
+
     def test_ood_all_datasets_use_the_same_condition_names_and_no_val_files(self):
         self.config["data"].update(split_method="ood", ood_type="base", ood_values={"test": ["O"]},
                                    random_split_ratios="ignored for ood")
@@ -163,9 +177,13 @@ class PrepareDataTests(unittest.TestCase):
                 self.assertEqual({p.name for p in (directory / method).glob("*.pt")}, {"train.pt", "test.pt"})
                 data = prepare(resolve_dataset_config(self.consumer(directory, method)))
                 rows = data.split_assignment.row_indices
-                self.assertEqual(rows["val"], rows["test"])
-                self.assertFalse(set(rows["train"]) & set(rows["test"]))
-                self.assertEqual(data.summary()["validation_source"], "test")
+                self.assertEqual(sorted(rows["train"] + rows["val"] + rows["test"]), list(range(len(data.frame))))
+                self.assertEqual(data.summary()["validation_source"], "training_holdout_10_percent")
+                self.assertEqual(data.summary()["validation_split_seed"], 2026)
+                self.assertTrue(rows["val"])
+                self.assertEqual(data.summary()["train_validation_overlap_rows"], 0)
+                self.assertEqual(data.summary()["validation_test_overlap_rows"], 0)
+                self.assertNotIn("O", set(data.frame.iloc[rows["val"]].base))
                 self.assertEqual(set(data.frame.iloc[rows["test"]].base), {"O"})
 
     def test_ood_matches_equivalent_smiles_and_train_selection_is_complement(self):
@@ -179,8 +197,9 @@ class PrepareDataTests(unittest.TestCase):
         summaries, calls = self.prepare_sources()
         self.assertEqual(calls, 0)
         swapped = prepare(resolve_dataset_config(self.consumer(summaries[0]["data_dir"])))
-        self.assertEqual(swapped.split_assignment.row_indices["train"], original["test"])
-        self.assertEqual(swapped.split_assignment.row_indices["test"], original["train"])
+        reverse = swapped.split_assignment.row_indices
+        self.assertCountEqual(reverse["train"] + reverse["val"], original["test"])
+        self.assertCountEqual(reverse["test"], original["train"] + original["val"])
 
     def test_ood_invalid_selections_and_missing_fields_fail(self):
         self.config["data"].update(dataset="buchwald_hartwig_neves", split_method="ood", ood_type="reactants")
@@ -208,12 +227,9 @@ class PrepareDataTests(unittest.TestCase):
             for item in selected:
                 data = prepare(resolve_dataset_config(self.consumer(item["data_dir"])))
                 rows = data.split_assignment.row_indices
-                if item["ood_type"]:
-                    self.assertEqual(rows["val"], rows["test"])
-                else:
-                    self.assertFalse(set(rows["train"]) & set(rows["val"]))
-                    self.assertFalse(set(rows["test"]) & set(rows["val"]))
-                    self.assertEqual(sum(map(len, rows.values())), 9)
+                self.assertFalse(set(rows["train"]) & set(rows["val"]))
+                self.assertFalse(set(rows["test"]) & set(rows["val"]))
+                self.assertEqual(len(set().union(*rows.values())), 9)
 
     def test_ood_tag_names_all_artifacts_and_rejects_conflicting_membership(self):
         self.config["data"].update(dataset="buchwald_hartwig_neves", split_method="ood", ood_type="reactants",

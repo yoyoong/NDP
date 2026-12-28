@@ -6,10 +6,9 @@ from src.util.bootstrap import configure_cuda_from_cli
 configure_cuda_from_cli("training", "configs/yield_predict.yaml")
 import torch
 import numpy as np
-from copy import deepcopy
 from src.util.utils import seed_everything, save_json
 from src.workflow import (
-    configuration, prepare, build_model, move_task_to_device,
+    configuration, prepare, build_model, training_state,
     train_epoch, epoch_batch_count, validation,
     TrainingProgress, ValidationStopper, run_paths, save_run_config,
     build_loggers, finish_loggers,
@@ -57,6 +56,11 @@ def train_split(c,args):
     data=prepare(c)
     has_validation=bool(data.tasks["val"])
     paths=run_paths(c,args)
+    payload={}
+    if args.resume:
+        payload=torch.load(paths.last,map_location=device,weights_only=False)
+        if payload.get("split_identity") is not None and payload["split_identity"]!=split_identity(c):
+            raise ValueError("Resume checkpoint was trained on a different data.data_dir")
     model=build_model(c,data).to(device)
     if args.init_checkpoint:
         source=type(model).load_from_checkpoint(args.init_checkpoint)
@@ -66,25 +70,26 @@ def train_split(c,args):
         new_diffusion={k:v for k,v in model.hparams["diffusion_cfg"].items() if k!="mode"}
         if old_diffusion!=new_diffusion:raise ValueError("Initialization requires the same diffusion parameterization/schedule")
         model.load_state_dict(source.state_dict())
-    train_tasks=[move_task_to_device(t,device) for t in data.tasks["train"]]
-    optimizer=torch.optim.AdamW(model.parameters(),lr=float(c["training"].get("lr",1e-3)),
-        weight_decay=float(c["training"].get("weight_decay",1e-4)))
-    ema=deepcopy(model).eval().requires_grad_(False)
-    decay=float(c["training"].get("ema_decay",0.995))
-    if not 0<=decay<1:raise ValueError("ema_decay must be in [0,1)")
+    train_tasks,optimizer,ema,decay=training_state(model,data,c["training"])
     paths.checkpoints.mkdir(parents=True,exist_ok=True)
     paths.output.mkdir(parents=True,exist_ok=True)
     start_epoch,step=0,0
     stopper=ValidationStopper(c["training"].get("patience",50))
+    summary=data.summary()
+    validation_source=summary["validation_source"]
     validation_score_definition = {
         "tasks": "pooled_rows", "contexts": "equal_weight_r2",
         "repeats": c["training"].get("validation_aggregation", "predictions"),
     }
-    payload={}
+    if validation_source == "training_holdout_10_percent":
+        validation_score_definition["holdout_rows"] = data.split_assignment.row_indices["val"]
     if args.resume:
-        payload=torch.load(paths.last,map_location=device,weights_only=False)
-        if payload.get("split_identity") is not None and payload["split_identity"]!=split_identity(c):
-            raise ValueError("Resume checkpoint was trained on a different data.data_dir")
+        previous = payload.get("validation_score_definition") or {}
+        if ("holdout_rows" in validation_score_definition and
+                (payload.get("validation_source") != validation_source or
+                 previous.get("holdout_rows") != validation_score_definition["holdout_rows"])):
+            raise ValueError("Cannot resume with different validation rows or a legacy checkpoint. "
+                             "Start a fresh run without --resume.")
         source=type(model).load_from_checkpoint(paths.last)
         for key in ["model_cfg","diffusion_cfg","vocab_sizes","categorical_names","continuous_dim","rxnfp_dim","preprocessing","context_ratios","min_context"]:
             if source.hparams[key]!=model.hparams[key]:
@@ -106,9 +111,11 @@ def train_split(c,args):
         if "rng_state" in payload:torch.set_rng_state(payload["rng_state"].cpu())
         if device.type=="cuda" and payload.get("cuda_rng_state") is not None:torch.cuda.set_rng_state(payload["cuda_rng_state"].cpu())
     save_run_config(c,paths)
-    save_json(data.summary(),paths.artifact("data_summary.json"))
+    save_json(summary,paths.artifact("data_summary.json"))
+    if "holdout_rows" in validation_score_definition:
+        save_json(data.split_assignment.row_indices,paths.artifact("training_holdout.json"))
     save_json(model.preprocessing,paths.artifact("preprocessing.json"))
-    total=start_epoch+1 if args.fast_dev_run else c["training"]["max_epochs"]
+    total=(start_epoch+1 if args.fast_dev_run else c["training"]["max_epochs"])
     every=c["training"]["check_val_every_n_epoch"]
     batch_tasks=int(c["training"].get("task_batch_size",1))
     print(f"Data={c['data']['data_dir']}; representation={c['data']['representation']}",flush=True)
@@ -117,9 +124,9 @@ def train_split(c,args):
     label = "experiment" if "experiment_name" in c else "version"
     print(f"Checkpoints: {paths.checkpoints}; outputs: {paths.output}; {label}: {paths.version or 'base'}",flush=True)
     loggers=build_loggers(c,run_id=payload.get("wandb_run_id"))
-    validation_source=data.summary()["validation_source"]
+    criterion=("val/r2" if has_validation else "last epoch")
     print(f"W&B enabled={bool(loggers)}; validation source={validation_source}; "
-          f"checkpoint selection={'val/r2' if has_validation else 'last epoch'}",flush=True)
+          f"checkpoint selection={criterion}",flush=True)
     if has_validation:
         print(f"Validation R2: pooled rows per Context; repeat aggregation={validation_score_definition['repeats']}; "
               "equal-weight mean across Context levels.", flush=True)
@@ -153,14 +160,15 @@ def train_split(c,args):
                         if not np.isfinite(score):raise FloatingPointError("Nonfinite validation score")
                         improved,stopped=stopper.observe(score)
                         for logger in loggers:logger.log_metrics({"val/r2":score,"epoch":epoch},step=step)
+                    best_r2=(stopper.best if has_validation else None)
                     if improved:
                         ema.save_checkpoint(paths.weight("best.ckpt"),epoch=epoch,step=step,
-                            best_validation_r2=stopper.best if has_validation else None,
+                            best_validation_r2=best_r2,
                             validation_source=validation_source,validation_score_definition=validation_score_definition,
                             config=c,split_identity=split_identity(c))
                         save_run_config(c,paths,selected=True)
                     model.save_checkpoint(paths.last,epoch=epoch,step=step,
-                        best_validation_r2=stopper.best if has_validation else None,validation_source=validation_source,
+                        best_validation_r2=best_r2,validation_source=validation_source,
                         validation_score_definition=validation_score_definition,
                         early_stopping_wait=stopper.wait,wandb_run_id=wandb_id,
                         optimizer=optimizer.state_dict(),ema_state_dict=ema.state_dict(),config=c,split_identity=split_identity(c),
