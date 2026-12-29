@@ -34,7 +34,7 @@ features:
   categorical_conditions: null
   continuous_conditions: null
   inputs:
-    include_conditions: false
+    include_conditions: true
     agent_columns: [reagent, catalyst, ligand, base, solvent, additive]
     smiles_mappings: {}
   condition_embedding_dims:
