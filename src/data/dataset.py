@@ -19,6 +19,7 @@ if __name__ == "__main__":
 import torch
 from torch.utils.data import DataLoader, Dataset
 from src.data.context import configured_context
+from src.data.splits import LEGACY_ROW_HOLDOUT, OOD_TASK_HOLDOUT
 
 from ..util.artifacts import ROOT as PROJECT_DIR
 from ..util.utils import lightning_imports
@@ -237,6 +238,8 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     count = data["random_split_num"]
     if split_method == "random" and (isinstance(count, bool) or not isinstance(count, int) or count < 1):
         raise ValueError("data.random_split_num must be a positive integer")
+    if not isinstance(data.get("random_validation_from_train", False), bool):
+        raise ValueError("data.random_validation_from_train must be true or false")
     if spec.get("predefined_split", False):
         if split_method != "random":
             raise ValueError(
@@ -259,6 +262,8 @@ def resolve_dataset_config(config: Mapping[str, Any]) -> Dict[str, Any]:
     )
     if split_method == "random":
         data["use_context"] = False
+        if data.get("random_validation_from_train") and not data["predefined_split"]:
+            data["train_only_categorical_vocab"] = True
     else:
         data.setdefault("use_context", any(key in data for key in (
             "context_type", "context_num", "context_percentages", "context_ratios")))
@@ -869,7 +874,12 @@ def resolve_split_ratios(config: Mapping[str, Any]) -> Tuple[List[float], List[f
     split_ratio_name(config)  # Validate types, finite values and allocation.
     requested = [float(value) for value in data["random_split_ratios"]]
     effective = list(requested)
-    if data.get("legacy_validation_subset"):
+    if data.get("random_validation_from_train"):
+        if requested[1] != 0:
+            raise ValueError("Use random_validation_from_train only with a zero middle ratio")
+        effective[1] = requested[0] * ZERO_VAL_TRAIN_SAMPLE_RATE
+        effective[0] -= effective[1]
+    elif data.get("legacy_validation_subset"):
         effective[1] = effective[0] * ZERO_VAL_TRAIN_SAMPLE_RATE
     return requested, effective
 
@@ -913,10 +923,30 @@ class SplitAssignment:
     task_ids: Dict[str, List[str]]
     requested_ratios: List[float]
     effective_ratios: List[float]
+    holdout_source: Optional[str] = None
 
 
-def yield_validation_holdout(indices, seed):
-    """Reserve 10% of the eligible OOD training rows across all tasks, without replacement."""
+def yield_validation_holdout(indices, task_ids, seed):
+    """Reserve ceil(10% of eligible training tasks) and keep their rows together."""
+    train = indices["train"]
+    labels = np.asarray(task_ids)[train]
+    # Sorted IDs give each task the same chance, independent of row order or size.
+    tasks, sizes = np.unique(labels, return_counts=True)
+    if len(tasks) < 2:
+        raise ValueError("OOD yield validation needs at least two training tasks after min_task_size filtering")
+    count = (len(tasks) + 9) // 10
+    # A single validation task must contain enough rows for pooled R².
+    candidates = tasks[sizes >= 2] if count == 1 else tasks
+    if not len(candidates):
+        raise ValueError("OOD yield validation needs a task with at least two validation rows for R²")
+    held = set(np.random.default_rng(seed).choice(candidates, size=count, replace=False))
+    return {"train": [i for i, task in zip(train, labels) if task not in held],
+            "val": [i for i, task in zip(train, labels) if task in held],
+            "test": list(indices["test"])}
+
+
+def _legacy_row_holdout(indices, seed):
+    """Reconstruct validation membership only when evaluating a row-selected checkpoint."""
     train = indices["train"]
     if len(train) < 3:
         raise ValueError("Yield holdout needs at least one training row and two validation rows for R²")
@@ -930,20 +960,27 @@ def split_metadata(config: Mapping[str, Any], assignment: SplitAssignment) -> Di
     """Report whether validation is independent, absent, legacy, or aliases test."""
     data = config["data"]
     rows = {name: set(indices) for name, indices in assignment.row_indices.items()}
-    holdout = data["split_method"] == "ood" and rows["val"] != rows["test"]
-    source = ("none" if not rows["val"] else
-              "training_holdout_10_percent" if holdout else
-              "test" if data["split_method"] == "ood" else
-              "training_subset_10_percent" if data.get("legacy_validation_subset") else
-              "independent_split")
-    return {
+    holdout = assignment.holdout_source
+    source = holdout or (
+        "none" if not rows["val"] else
+        "test" if data["split_method"] == "ood" else
+        "training_subset_10_percent" if data.get("legacy_validation_subset") else
+        "independent_split"
+    )
+    metadata = {
         "validation_source": source,
-        "validation_sampling_unit": "task" if source == "test" else "row",
-        **({"validation_split_seed": int(config["seed"])} if holdout else {}),
+        "validation_sampling_unit": "task" if source in {"test", OOD_TASK_HOLDOUT} else "row",
         "train_validation_overlap_rows": len(rows["train"] & rows["val"]),
         "train_test_overlap_rows": len(rows["train"] & rows["test"]),
         "validation_test_overlap_rows": len(rows["val"] & rows["test"]),
     }
+    if holdout:
+        metadata["validation_split_seed"] = int(config["seed"])
+    if holdout == OOD_TASK_HOLDOUT:
+        tasks = assignment.task_ids
+        metadata["validation_task_ids"] = tasks["val"]
+        metadata["train_validation_overlap_tasks"] = len(set(tasks["train"]).intersection(tasks["val"]))
+    return metadata
 
 
 def validate_split_rows(config, indices, count):
@@ -964,9 +1001,9 @@ def validate_split_rows(config, indices, count):
     elif config["data"].get("legacy_validation_subset"):
         valid = bool(groups["val"]) and groups["val"] <= groups["train"]
     else:
-        requested, _ = resolve_split_ratios(config)
+        _, effective = resolve_split_ratios(config)
         valid = (not groups["train"] & groups["val"]
-                 and (bool(groups["val"]) if not requested or requested[1] else not groups["val"]))
+                 and (bool(groups["val"]) if not effective or effective[1] else not groups["val"]))
     if not valid or (config["data"]["split_method"] != "ood" and groups["val"] & groups["test"]):
         raise ValueError("Split violates train/validation/test membership rules")
 
@@ -1014,6 +1051,16 @@ def create_data_split(frame: pd.DataFrame, config: Mapping[str, Any]) -> SplitAs
     seed = int(config["seed"])
     if split_method == "random":
         row_indices = _partition_indices(len(frame), requested, seed)
+        if config["data"].get("random_validation_from_train"):
+            # Preserve the outer test split and the original seeded validation draw.
+            pool = row_indices["train"]
+            if len(pool) < 3:
+                raise ValueError("Random holdout needs one training row and two validation rows for R²")
+            n_val = max(2, round(len(pool) * ZERO_VAL_TRAIN_SAMPLE_RATE))
+            val = np.random.default_rng(seed + 1).permutation(pool)[:n_val].tolist()
+            held = set(val)
+            row_indices["train"] = [i for i in pool if i not in held]
+            row_indices["val"] = val
     else:
         from src.data.ood import ood_test_mask
         test_mask = ood_test_mask(frame, config)
@@ -1286,7 +1333,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             raise ValueError(f"data.{setting} must be a positive integer")
         return value
 
-    def setup(self, stage: Optional[str] = None) -> None:
+    def setup(self, stage: Optional[str] = None, *, legacy_row_holdout: bool = False) -> None:
         if self.frame is not None:
             return
         if self.config["data"].get("data_dir"):
@@ -1312,15 +1359,22 @@ class ReactionTaskDataModule(pl.LightningDataModule):
                 raise ValueError(f"A prepared stage has no tasks with min_task_size={minimum}; lower data.min_task_size")
         # Prepared OOD caches contain train/test only. Sample after checking cache
         # membership and minimum task size, before fitting vocabularies or scaling.
+        holdout_source = None
         if (self.config["data"]["split_method"] == "ood"
                 and self.config.get("diffusion", {}).get("mode") == "yield"):
-            row_indices = yield_validation_holdout(row_indices, int(self.config["seed"]))
+            seed = int(self.config["seed"])
+            if legacy_row_holdout and self.saved_preprocessing is not None:
+                row_indices = _legacy_row_holdout(row_indices, seed)
+                holdout_source = LEGACY_ROW_HOLDOUT
+            else:
+                row_indices = yield_validation_holdout(row_indices, frame["task_id"], seed)
+                holdout_source = OOD_TASK_HOLDOUT
             embeddings = dict(embeddings, val=embeddings["train"])
             self.config["data"]["train_only_categorical_vocab"] = True
         if row_indices is not assignment.row_indices:
             assignment = SplitAssignment(row_indices,
                 {name: sorted(frame.iloc[indices].task_id.unique()) for name, indices in row_indices.items()},
-                assignment.requested_ratios, assignment.effective_ratios)
+                assignment.requested_ratios, assignment.effective_ratios, holdout_source)
         split_frames = {
             name: frame.iloc[indices].copy()
             for name, indices in row_indices.items()
@@ -1545,6 +1599,9 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             if global_task
             else self.frame.groupby("task_id").size()
         )
+        metadata = split_metadata(self.config, self.split_assignment)
+        if self.split_assignment.holdout_source == OOD_TASK_HOLDOUT:
+            metadata["validation_task_labels"] = [task["task_label"] for task in self.tasks["val"]]
         return {
             "dataset": self.config["data"]["dataset"],
             "split_method": self.config["data"]["split_method"],
@@ -1560,7 +1617,7 @@ class ReactionTaskDataModule(pl.LightningDataModule):
             "batch_size": self.batch_size,
             "requested_split_ratios": requested_ratios,
             "effective_split_ratios": effective_ratios,
-            **split_metadata(self.config, self.split_assignment),
+            **metadata,
             "rows": len(self.frame),
             "tasks": int(len(task_sizes)),
             "task_size": task_sizes.describe().to_dict(),

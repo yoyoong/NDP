@@ -116,11 +116,11 @@ def configuration(path,mode=None,*,for_training=False,data_dir=None,representati
     return config
 
 
-def prepare(config,preprocessing=None,*,rebuild_cache=False):
+def prepare(config,preprocessing=None,*,rebuild_cache=False,legacy_row_holdout=False):
     if not config.get("data",{}).get("data_dir"):
         raise ValueError("Training/evaluation requires data.data_dir; run src.data.prepare_data first")
     data=ReactionTaskDataModule(config,preprocessing=preprocessing,rebuild_cache=rebuild_cache)
-    data.setup()
+    data.setup(legacy_row_holdout=legacy_row_holdout)
     config.update(data.config)
     return data
 
@@ -152,8 +152,10 @@ def load_run(config_path,checkpoint=None,device="cpu",*,prediction_only=False):
         torch.set_float32_matmul_precision(precision)
     checkpoint=checkpoint or config["evaluation"]["checkpoint"]
     model=NeuralDiffusionProcess.load_from_checkpoint(checkpoint,map_location="cpu").to(device).eval()
-    from src.data.splits import split_identity
+    from src.data.splits import LEGACY_ROW_HOLDOUT, OOD_TASK_HOLDOUT, split_identity
     checkpoint_data=torch.load(checkpoint,map_location="cpu",weights_only=False)
+    source=checkpoint_data.get("validation_source")
+    saved_val=(checkpoint_data.get("validation_score_definition") or {}).get("holdout_rows")
     saved_identity=checkpoint_data.get("split_identity")
     saved_config=checkpoint_data.get("config")
     if saved_identity is None and isinstance(saved_config,dict):
@@ -168,7 +170,13 @@ def load_run(config_path,checkpoint=None,device="cpu",*,prediction_only=False):
                          "select its corresponding checkpoint and saved config")
     if config["diffusion"]["mode"]!=model.mode:
         raise ValueError("Checkpoint diffusion mode differs from config")
-    data=prepare(config,model.preprocessing)
+    # Evaluation may change the sampling seed, but never the checkpoint's holdout.
+    split_config=config
+    if source in {LEGACY_ROW_HOLDOUT, OOD_TASK_HOLDOUT} and isinstance(saved_config,dict):
+        split_config=dict(config,seed=saved_config["seed"])
+    data=prepare(split_config,model.preprocessing,legacy_row_holdout=source==LEGACY_ROW_HOLDOUT)
+    if saved_val is not None and data.split_assignment.row_indices["val"] != saved_val:
+        raise ValueError("Validation membership differs from the saved checkpoint")
     if model.hparams["feature_metadata"]!=data.feature_metadata:
         raise ValueError("Checkpoint feature signature differs; use the run's saved config")
     if data.vocab_sizes!=model.vocab_sizes or list(config["data"]["categorical_conditions"])!=model.names:

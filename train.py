@@ -42,7 +42,7 @@ def main():
 
 
 def train_split(c,args):
-    from src.data.splits import split_identity
+    from src.data.splits import OOD_TASK_HOLDOUT, split_identity
     if args.max_epochs is not None:
         if args.max_epochs<1:raise ValueError("--max-epochs must be positive")
         c["training"]["max_epochs"]=args.max_epochs
@@ -81,13 +81,15 @@ def train_split(c,args):
         "tasks": "pooled_rows", "contexts": "equal_weight_r2",
         "repeats": c["training"].get("validation_aggregation", "predictions"),
     }
-    if validation_source == "training_holdout_10_percent":
+    if validation_source == OOD_TASK_HOLDOUT:
         validation_score_definition["holdout_rows"] = data.split_assignment.row_indices["val"]
+        validation_score_definition["holdout_tasks"] = summary["validation_task_ids"]
     if args.resume:
         previous = payload.get("validation_score_definition") or {}
         if ("holdout_rows" in validation_score_definition and
                 (payload.get("validation_source") != validation_source or
-                 previous.get("holdout_rows") != validation_score_definition["holdout_rows"])):
+                 previous.get("holdout_rows") != validation_score_definition["holdout_rows"] or
+                 previous.get("holdout_tasks") != validation_score_definition["holdout_tasks"])):
             raise ValueError("Cannot resume with different validation rows or a legacy checkpoint. "
                              "Start a fresh run without --resume.")
         source=type(model).load_from_checkpoint(paths.last)
@@ -121,6 +123,9 @@ def train_split(c,args):
     print(f"Data={c['data']['data_dir']}; representation={c['data']['representation']}",flush=True)
     print(f"Mode={model.mode}; device={device}; train/val/test={data.split_row_counts}; "
           f"epochs={start_epoch}/{total}",flush=True)
+    if validation_source == OOD_TASK_HOLDOUT:
+        print(f"OOD task fields={c['data']['task_fields']}; train/val/test tasks={summary['split_task_counts']}; "
+              f"held out={summary['validation_task_labels']}",flush=True)
     label = "experiment" if "experiment_name" in c else "version"
     print(f"Checkpoints: {paths.checkpoints}; outputs: {paths.output}; {label}: {paths.version or 'base'}",flush=True)
     loggers=build_loggers(c,run_id=payload.get("wandb_run_id"))

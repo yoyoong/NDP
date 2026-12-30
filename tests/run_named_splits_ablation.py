@@ -688,7 +688,7 @@ def initialize(args):
           "base":base,"splits":splits,"all_splits":all_splits,"excluded_splits":removed,
           "stages":stages(),"source_hashes":source_hashes(),
           "protocol":f"Sequential OFAT; each candidate covers all {len(splits)} selected splits; rank equal-weight mean pooled test R2.",
-          "validation":"Native monitor: val=test, every 10 epochs, 8 samples, one draw; seed 2026.",
+          "validation":"Reserve 10% of training tasks, rounded up, with seed 2026.",
           "sampling_seed":12026,"source_config":str(Path(args.config).resolve()),
           "original_config_text":Path(args.config).read_text(),"gpus":args.gpus}
     write(output/"plan.json",plan)
@@ -815,7 +815,7 @@ def report(args,plan):
     write(output/"progress.json",{"status":"complete","baseline_r2":baseline["r2_mean"],"best_r2":best["r2_mean"]})
     lines=[plan["protocol"],"Training/validation seed=2026; inference uses the public seed+10000 substream.",
         f"Every split is scored by pooling all test rows, then all {len(plan['splits'])} split scores receive equal weight.",
-        "Validation aliases test: these are exploratory, test-tuned scores; not unbiased independent-test estimates.",
+        "Hyperparameters are ranked by test scores. Treat this search as exploratory.",
         "A configuration with nonfinite loss on any split is disqualified; no partial-split mean is used.",
         f"Baseline mean R2={baseline['r2_mean']:.6f}; selected mean R2={best['r2_mean']:.6f}",
         "MAE/RMSE are fractional yields. Across-split SD is not training-seed uncertainty.",
@@ -889,7 +889,7 @@ def chinese_report(output,plan,summary,comparison,selected):
     if (output/"projection_cache_parity.json").exists():
         lines.append("实验脚本仅在无梯度评估中缓存不变反应特征的编码；CPU及真实GPU在high/highest精度下对齐通过，逐点预测、指标、权重和随机数状态完全一致。详见projection_cache_parity.json。")
     if summary["numerical_failures"]:lines.append("数值失败配置整体排除，不计算成功划分的部分均值；记录见failed_trials.csv。")
-    lines += ["src与原configs保持不变；当前原始流程使用validation=test，分数参与了选模与调参，属于探索性比较，不能据此宣称独立测试集SOTA。顺序单因素搜索也不保证全局最优。跨划分标准差不是跨种子误差。",""]
+    lines += ["该脚本按测试分数对超参数排序，结果仅用于探索性比较。顺序单因素搜索不保证全局最优。跨划分标准差与跨种子误差含义不同。",""]
     (output/"README_zh.md").write_text("\n".join(lines))
 
 

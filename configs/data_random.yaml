@@ -1,0 +1,20 @@
+# Use the feature settings from configs/data.yaml, including reaction conditions.
+seed: 42
+data:
+  dataset:
+    - buchwald_hartwig_ahneman
+    - buchwald_hartwig_neves
+    - buchwald_hartwig_rinehart
+    - deoxyfluorination_nielsen
+    - suzuki_miyaura_perera
+  split_method: random
+  random_split_num: 5
+  # 先按原比例划分训练池和测试集，再将训练池中 10% 的行移至独立验证集。
+  random_validation_from_train: true
+  random_split_ratios:
+    - [0.7, 0, 0.3]
+    - [0.5, 0, 0.5]
+    - [0.3, 0, 0.7]
+    - [0.2, 0, 0.8]
+    - [0.1, 0, 0.9]
+    - [0.05, 0, 0.95]

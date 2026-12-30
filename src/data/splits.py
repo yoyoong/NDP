@@ -13,6 +13,8 @@ from src.util.artifacts import ROOT, local_path
 
 
 STAGES = ("train", "val", "test")
+OOD_TASK_HOLDOUT = "training_task_holdout_10_percent"
+LEGACY_ROW_HOLDOUT = "training_holdout_10_percent"
 SOURCE_PATHS = ("raw_data", "processed_data", "reagent_dictionary", "predefined_split_files")
 
 
@@ -82,6 +84,8 @@ def split_definition(config):
         definition.update(ood_type=data["ood_type"], ood_tag=data["ood_tag"], ood_values=data["ood_values"])
     else:
         definition["random_split_ratios"] = None if data.get("predefined_split") else list(data["random_split_ratios"])
+        if data.get("random_validation_from_train") and not data.get("predefined_split"):
+            definition["random_validation_from_train"] = True
     if data.get("split_name"):
         definition.update(split_name=data["split_name"], split_protocol="ahneman_official_v1")
     return definition
@@ -214,6 +218,9 @@ def select_data_directory(config):
     ratios = definition.get("random_split_ratios", definition.get("split_ratios"))
     result["data"].pop("split_ratios", None)
     result["data"].pop("legacy_validation_subset", None)
+    result["data"].pop("random_validation_from_train", None)
+    if definition.get("random_validation_from_train"):
+        result["data"]["random_validation_from_train"] = True
     result["data"]["predefined_split"] = definition["split_method"] == "random" and ratios is None
     # Old prepared random splits intentionally reused 10% of train as validation.
     # Keep their membership/identity intact; new preparations never use this rule.

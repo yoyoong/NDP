@@ -1,4 +1,4 @@
-"""Disjoint 10% validation screening and frozen evaluation of 10 named yield splits."""
+"""Hold out 10% of training tasks for validation on 10 named OOD splits."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from copy import deepcopy
@@ -17,6 +17,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from src.scripts.run_yield_prediction import NAMED_SPLITS, build_plan, write_json
+from src.data.splits import OOD_TASK_HOLDOUT
 
 SPLITS = [s for s in NAMED_SPLITS if s not in {"Halide_Cl", "Nonpyridyl", "Plate2"}]
 SEED = 2026
@@ -92,10 +93,11 @@ def fit(job, c, directory):
     torch.set_float32_matmul_precision("high")
     data = prepare(c)
     summary = data.summary()
-    counts = summary["split_row_counts"]
+    counts = summary["split_task_counts"]
     if (split_identity(c) != job["split_identity"]
-            or summary["validation_source"] != "training_holdout_10_percent"
-            or counts["val"] != max(2, (counts["train"] + counts["val"] + 9) // 10)
+            or summary["validation_source"] != OOD_TASK_HOLDOUT
+            or counts["val"] != (counts["train"] + counts["val"] + 9) // 10
+            or summary["train_validation_overlap_tasks"]
             or any(summary[k] for k in ("train_validation_overlap_rows", "train_test_overlap_rows",
                                         "validation_test_overlap_rows"))):
         raise ValueError("Unexpected validation membership")
@@ -213,7 +215,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpus", nargs="+", default=list(map(str,range(8))))
     parser.add_argument("--config",default="configs/yield_predict.yaml")
-    parser.add_argument("--output",type=Path,default=ROOT/"outputs/ablation/ahneman_holdout10_2026")
+    parser.add_argument("--output",type=Path,default=ROOT/"outputs/ablation/ahneman_task_holdout10_2026")
     parser.add_argument("--screen-epochs",type=int,default=200)
     parser.add_argument("--cpu-workers", type=int, default=0)
     parser.add_argument("--evaluate-screen", action="store_true",
@@ -230,7 +232,7 @@ def main():
     base["seed"] = SEED
     base["training"].update(seed=SEED,validation_seed=SEED,enable_progress_bar=False)
     plan.update(screen_epochs=args.screen_epochs,changes=CHANGES,
-                validation_source="training_holdout_10_percent",device="cpu" if args.cpu_workers else "cuda")
+                validation_source=OOD_TASK_HOLDOUT,device="cpu" if args.cpu_workers else "cuda")
     if (out/"plan.json").exists() and read(out/"plan.json") != plan:
         raise ValueError("Use a new output directory for changed inputs")
     write_json(out/"plan.json",plan)

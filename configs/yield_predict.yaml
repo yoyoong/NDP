@@ -18,7 +18,7 @@ model:
   layers: 3 # 去噪网络的残差层数。
   condition_embedding_dim: 64 # 催化剂、碱等离散条件的嵌入维度。
   dropout: 0.0 # 随机丢弃特征的比例；0 表示关闭。
-  target_attention: false # 是否让待预测实验之间通过注意力交换信息。
+  target_attention: true # 是否让待预测实验之间通过注意力交换信息。
   auxiliary_context: false # 是否从当前带噪状态构造额外的带噪辅助信息；不需要已知产率。
 
 diffusion:
@@ -30,7 +30,7 @@ diffusion:
   beta_end: 0.5 # linear 日程末步的噪声强度；组合需满足末端 alpha_bar <= 0.01。
 
 training:
-  # OOD 从原训练集跨任务随机留出 10% 的行，仅用于验证，按整体 R² 选模。
+  # OOD 随机留出 10% 的完整训练任务（任务数向上取整），合并验证行计算 R² 选模。
   max_epochs: 1000 # 最多训练的轮数。
   check_val_every_n_epoch: 10 # 每隔多少轮验证并选择最佳模型；最后一轮也会验证。
   patience: 50 # 验证 R² 连续未提高的早停等待次数。
